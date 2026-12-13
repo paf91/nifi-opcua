@@ -11,6 +11,8 @@ import org.apache.nifi.util.TestRunner;
 import org.eclipse.milo.opcua.stack.core.types.builtin.*;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -117,6 +119,113 @@ class ByteLimitsTest {
     }
 
     @Test
+    void encodedRecordsKeepExactUtf8BytesThroughLaterEncodesAndRetries() throws Exception {
+        OutputSettings output =
+                OutputOptionsTest.output("tag,value", "JSON Array", "ISO-8601", false, 0);
+        byte[] expected = "{\"tag\":\"temperature\",\"value\":12}".getBytes(StandardCharsets.UTF_8);
+        byte[] first =
+                NotificationJson.encode(
+                        TAG, new DataValue(new Variant(12)), expected.length, output);
+        NotificationBuffer buffer = new NotificationBuffer(4, 256, 128, output);
+        assertTrue(buffer.offer(first));
+        List<byte[]> pending = buffer.reserve(1);
+        assertArrayEquals(expected, pending.get(0));
+
+        byte[] utf8 = "{\"tag\":\"temperature\",\"value\":\"Ω\"}".getBytes(StandardCharsets.UTF_8);
+        DataValue multibyte = new DataValue(new Variant("Ω"));
+        byte[] second = NotificationJson.encode(TAG, multibyte, utf8.length, output);
+        assertArrayEquals(utf8, second);
+        assertThrows(
+                NotificationJson.RecordTooLargeException.class,
+                () -> NotificationJson.encode(TAG, multibyte, utf8.length - 1, output));
+        assertTrue(buffer.offer(second));
+        assertArrayEquals(expected, pending.get(0));
+        buffer.release();
+        List<byte[]> retry = buffer.reserve(4);
+        assertEquals(2, retry.size());
+        assertArrayEquals(expected, retry.get(0));
+        assertArrayEquals(utf8, retry.get(1));
+        assertEquals((long) expected.length + utf8.length, buffer.snapshot().get("bytes"));
+    }
+
+    @Test
+    void transientBytePressureSkipsSimpleEncodingButPreservesComplexFailures() throws Exception {
+        List<Integer> encodedAt = new ArrayList<>();
+        ConsumeOPCUA p =
+                new ProcessorTest.OfflineProcessor() {
+                    @Override
+                    byte[] encodeNotification(
+                            TagDefinition tag, DataValue value, int limit, OutputSettings output)
+                            throws IOException {
+                        encodedAt.add(limit);
+                        if (value.getValue().getValue() instanceof int[])
+                            throw new IOException("complex value failed to encode");
+                        try {
+                            return super.encodeNotification(tag, value, limit, output);
+                        } catch (NotificationJson.RecordTooLargeException e) {
+                            throw new IOException(e);
+                        }
+                    }
+                };
+        TestRunner r = ProcessorTest.configured(p);
+        r.setProperty(ConsumeOPCUA.OUTPUT_FIELDS, "tag,value");
+        r.setProperty(ConsumeOPCUA.RECORD_BYTES, "32");
+        r.setProperty(ConsumeOPCUA.BUFFER_BYTES, "51");
+        p.start(r.getProcessContext());
+        try {
+            p.acceptForTest(TAG, new DataValue(new Variant(12))); // 32 bytes, leaving 19.
+            p.acceptForTest(TAG, new DataValue(new Variant(7)));
+            p.acceptForTest(TAG, new DataValue(new Variant(""))); // Fits only the full budget.
+            p.acceptForTest(TAG, new DataValue(new Variant(new int[] {4, 5})));
+            assertEquals(Arrays.asList(32, 19, 19), encodedAt);
+            r.run(1, false, false);
+            assertDropReport(r, 1, 2, 0, 1);
+
+            p.acceptForTest(TAG, new DataValue(new Variant(7)));
+            assertEquals(Arrays.asList(32, 19, 19, 32), encodedAt);
+            r.run(1, false, false);
+            assertEquals(Arrays.asList(12, 7), OutputOptionsTest.values(r, ConsumeOPCUA.SUCCESS));
+            assertEquals(1, r.getLogger().getErrorMessages().size());
+            assertEquals(Long.valueOf(3), r.getCounterValue("OPC UA notifications dropped"));
+            Map<String, Object> health = p.diagnosticSnapshot(r.getProcessContext());
+            assertEquals(3L, health.get("notificationsDropped"));
+            assertEquals(0L, health.get("oversizedNotifications"));
+            assertEquals(1L, health.get("encodingFailures"));
+        } finally {
+            p.stop();
+        }
+    }
+
+    private static void assertDropReport(
+            TestRunner r, int reports, int capacity, int oversized, int failures) {
+        assertEquals(reports, r.getLogger().getErrorMessages().size());
+        String text = r.getLogger().getErrorMessages().get(reports - 1).toString();
+        int total = capacity + oversized + failures;
+        assertTrue(text.contains("Dropped " + total + " OPC UA notifications locally"), text);
+        assertTrue(text.contains("insufficient buffer capacity = " + capacity), text);
+        assertTrue(text.contains("Maximum Record Bytes = " + oversized), text);
+        assertTrue(text.contains("encoding failures = " + failures), text);
+    }
+
+    @Test
+    void permanentlySmallRecordLimitStillReportsOversizedNotifications() throws Exception {
+        ConsumeOPCUA p = new ProcessorTest.OfflineProcessor();
+        TestRunner r = ProcessorTest.configured(p);
+        r.setProperty(ConsumeOPCUA.OUTPUT_FIELDS, "tag,value");
+        r.setProperty(ConsumeOPCUA.RECORD_BYTES, "19");
+        p.start(r.getProcessContext());
+        try {
+            p.acceptForTest(TAG, new DataValue(new Variant(7)));
+            Map<String, Object> health = p.diagnosticSnapshot(r.getProcessContext());
+            assertEquals(1L, health.get("notificationsDropped"));
+            assertEquals(1L, health.get("oversizedNotifications"));
+            assertEquals(0L, health.get("encodingFailures"));
+        } finally {
+            p.stop();
+        }
+    }
+
+    @Test
     void rejectsLimitsThatCouldLeaveRecordsUndrainable() {
         TestRunner runner = ProcessorTest.configured(new ProcessorTest.OfflineProcessor());
         runner.setProperty(ConsumeOPCUA.RECORD_BYTES, "1024");
@@ -130,7 +239,7 @@ class ByteLimitsTest {
     }
 
     @Test
-    void reportsOversizedSeparatelyFromFullBuffer() throws Exception {
+    void reportsOversizedSeparatelyFromFullBufferAndOnlyPendingDropsAtStop() throws Exception {
         ProcessorTest.OfflineProcessor p = new ProcessorTest.OfflineProcessor();
         TestRunner r = ProcessorTest.configured(p);
         r.setProperty(ConsumeOPCUA.BUFFER, "1");
@@ -146,10 +255,17 @@ class ByteLimitsTest {
             assertEquals(0L, health.get("encodingFailures"));
             r.run(1, false, false);
             r.assertTransferCount(ConsumeOPCUA.SUCCESS, 1);
-            assertEquals(Long.valueOf(2), r.getCounterValue("OPC UA notifications dropped"));
+            assertDropReport(r, 1, 1, 1, 0);
+            p.acceptForTest(TAG, new DataValue(new Variant(new byte[10000])));
         } finally {
             p.stop();
         }
+        assertDropReport(r, 2, 0, 1, 0);
+        assertTrue(r.getLogger().getErrorMessages().get(1).toString().contains("before stop"));
+        assertEquals(Long.valueOf(2), r.getCounterValue("OPC UA notifications dropped"));
+        Map<String, Object> health = p.diagnosticSnapshot(r.getProcessContext());
+        assertEquals(3L, health.get("notificationsDropped"));
+        assertEquals(2L, health.get("oversizedNotifications"));
     }
 
     @Test

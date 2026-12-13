@@ -46,6 +46,23 @@ class DiagnosticsTest {
         assertTrue(result.getExplanation().contains("serverCertificateValidation=" + mode.value()));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"None, None", "invalid, unavailable"})
+    void verificationReportsConfigurationFailuresBeforeConnecting(String mode, String expected) {
+        ConsumeOPCUA processor = new ConsumeOPCUA();
+        TestRunner runner = ProcessorTest.configured(processor);
+        runner.removeProperty("DemoSwitch");
+        runner.setProperty(ConsumeOPCUA.SERVER_CERTIFICATE_VALIDATION, mode);
+        ConfigVerificationResult result =
+                processor.verify(runner.getProcessContext(), null, Collections.emptyMap()).get(0);
+        assertEquals(ConfigVerificationResult.Outcome.FAILED, result.getOutcome());
+        String text = result.getExplanation();
+        String header =
+                "Verification failed. Stage = Configuration. Server Certificate Validation = ";
+        assertTrue(text.startsWith(header + expected + "."), text);
+        assertTrue(text.contains("at least one NodeId"), text);
+    }
+
     @Test
     void quietSubscriptionKeepAliveDoesNotPretendToBeAFreshValue() {
         ConnectionDiagnostics report = new ConnectionDiagnostics();
@@ -67,6 +84,94 @@ class DiagnosticsTest {
         assertTrue(report.sessionActive(new NodeId(1, "two")));
         assertEquals(3, report.snapshot().get("sessionActivations"));
         assertEquals(true, report.snapshot().get("settingsMayBeStale"));
+    }
+
+    @Test
+    void reportsNotificationGapsOnceAndIgnoresLateCallbacks() {
+        ConsumeOPCUA processor = new ProcessorTest.OfflineProcessor();
+        TestRunner runner = ProcessorTest.configured(processor);
+        ConnectionAttempt generation = new ConnectionAttempt();
+        try {
+            runner.run(1, false, true);
+            processor.recordDataLoss(generation);
+            processor.recordDataLoss(generation);
+            generation.cancel();
+            processor.recordDataLoss(generation);
+
+            runner.run(1, false, false);
+            assertEquals(1, runner.getLogger().getErrorMessages().size());
+            String message = runner.getLogger().getErrorMessages().get(0).toString();
+            assertTrue(message.contains("OPC UA client detected gaps in notifications"), message);
+            assertTrue(message.contains("loss events = 2"), message);
+            assertFalse(message.contains("server"), message);
+            String counter = "OPC UA server data loss events";
+            assertEquals(Long.valueOf(2), runner.getCounterValue(counter));
+
+            runner.run(1, false, false);
+            assertEquals(1, runner.getLogger().getErrorMessages().size());
+            assertEquals(Long.valueOf(2), runner.getCounterValue(counter));
+            assertEquals(
+                    2L,
+                    processor
+                            .diagnosticSnapshot(runner.getProcessContext())
+                            .get("serverDataLossEvents"));
+        } finally {
+            runner.shutdown();
+        }
+    }
+
+    @Test
+    void countsOnlyDataValueQueueOverflowBeforeADropAndKeepsStatusRouting() throws Exception {
+        ConsumeOPCUA p = new ProcessorTest.OfflineProcessor();
+        TestRunner r = ProcessorTest.configured(p);
+        r.setProperty(ConsumeOPCUA.QUALITY_ROUTING, "true");
+        r.setProperty(ConsumeOPCUA.BUFFER, "8");
+        r.setProperty(ConsumeOPCUA.DIAGNOSTICS_INTERVAL, "3600");
+        p.start(r.getProcessContext());
+        try {
+            StatusCode[] status = {
+                new StatusCode(0x0080L),
+                new StatusCode(0x0400L),
+                new StatusCode(0x0880L),
+                new StatusCode(0x0C80L),
+                null,
+                new StatusCode(0x4480L),
+                new StatusCode(0x40000480L),
+                new StatusCode(0x80000480L),
+                new StatusCode(0x0480L)
+            };
+            for (int i = 0; i < status.length; i++) {
+                p.acceptForTest(
+                        ByteLimitsTest.TAG, new DataValue(new Variant(i), status[i], null, null));
+                assertEquals(
+                        (long) Math.max(0, i - 4),
+                        p.diagnosticSnapshot(r.getProcessContext())
+                                .get("serverQueueOverflowNotifications"),
+                        "status " + status[i]);
+            }
+            r.run(1, false, false);
+            assertEquals(
+                    Arrays.asList(0, 1, 2, 3, 5),
+                    OutputOptionsTest.values(r, ConsumeOPCUA.SUCCESS));
+            assertEquals(Arrays.asList(4, 6), OutputOptionsTest.values(r, ConsumeOPCUA.UNCERTAIN));
+            assertEquals(
+                    Collections.singletonList(7), OutputOptionsTest.values(r, ConsumeOPCUA.BAD));
+            r.assertTransferCount(ConsumeOPCUA.DIAGNOSTICS, 1);
+            JsonNode health =
+                    JSON.readTree(
+                            r.getContentAsByteArray(
+                                    r.getFlowFilesForRelationship(ConsumeOPCUA.DIAGNOSTICS)
+                                            .get(0)));
+            assertEquals(4L, health.get("serverQueueOverflowNotifications").longValue());
+            assertEquals(0L, health.get("serverDataLossEvents").longValue());
+            assertEquals(1L, health.get("notificationsDropped").longValue());
+            assertEquals(
+                    4L,
+                    p.diagnosticSnapshot(r.getProcessContext())
+                            .get("serverQueueOverflowNotifications"));
+        } finally {
+            p.stop();
+        }
     }
 
     @Test
@@ -194,9 +299,21 @@ class DiagnosticsTest {
         r.setProperty(ConsumeOPCUA.DIAGNOSTICS_INTERVAL, "3600");
         p.start(r.getProcessContext());
         try {
+            Map<?, ?> empty = (Map<?, ?>) p.diagnosticSnapshot(r.getProcessContext()).get("buffer");
+            assertTrue(empty.containsKey("oldestQueuedAgeMs"));
+            assertNull(empty.get("oldestQueuedAgeMs"));
             p.acceptForTest(
                     ByteLimitsTest.TAG,
                     new DataValue(new Variant("measurement-must-not-appear-in-health")));
+            Thread.sleep(20);
+            long age =
+                    ((Number)
+                                    ((Map<?, ?>)
+                                                    p.diagnosticSnapshot(r.getProcessContext())
+                                                            .get("buffer"))
+                                            .get("oldestQueuedAgeMs"))
+                            .longValue();
+            assertTrue(age >= 20);
             ProcessSession failed = spy(r.getProcessSessionFactory().createSession());
             AtomicReference<Consumer<Throwable>> failure = new AtomicReference<>();
             doAnswer(
@@ -222,6 +339,10 @@ class DiagnosticsTest {
             assertEquals(
                     1, health.get("buffer").get("records").asInt()); // snapshot before data commit
             assertTrue(health.get("buffer").get("reserved").asBoolean());
+            assertTrue(health.get("buffer").get("oldestQueuedAgeMs").asLong() >= age);
+            assertNull(
+                    ((Map<?, ?>) p.diagnosticSnapshot(r.getProcessContext()).get("buffer"))
+                            .get("oldestQueuedAgeMs"));
             assertFalse(
                     new String(content, java.nio.charset.StandardCharsets.UTF_8)
                             .contains("measurement-must-not-appear"));

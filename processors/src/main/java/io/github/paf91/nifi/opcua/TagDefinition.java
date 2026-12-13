@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.paf91.nifi.opcua;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -127,12 +130,8 @@ final class TagDefinition {
 
     private static final ObjectMapper JSON =
             new ObjectMapper()
-                    .enable(
-                            com.fasterxml.jackson.core.JsonParser.Feature
-                                    .STRICT_DUPLICATE_DETECTION)
-                    .enable(
-                            com.fasterxml.jackson.databind.DeserializationFeature
-                                    .FAIL_ON_TRAILING_TOKENS);
+                    .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                    .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final Set<String> FIELDS =
             new java.util.HashSet<>(
                     java.util.Arrays.asList(
@@ -143,61 +142,68 @@ final class TagDefinition {
                             "deadbandType",
                             "deadbandValue"));
 
+    static JsonNode readJson(String text) throws JsonProcessingException {
+        return JSON.readTree(text);
+    }
+
     static TagDefinition parse(String alias, String text, double sampling, int queue) {
         String id = text == null ? "" : text.trim();
+        if (!id.startsWith("{")) return fromNodeId(alias, id, sampling, queue, true, 0, 0);
+        try {
+            return parseOptions(alias, readJson(id), sampling, queue, false);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("Invalid tag JSON");
+        }
+    }
+
+    static TagDefinition parseOptions(
+            String alias, JsonNode node, double sampling, int queue, boolean allowAlias) {
+        java.util.Iterator<String> fields = node.fieldNames();
+        while (fields.hasNext()) {
+            String field = fields.next();
+            if (!FIELDS.contains(field) && !(allowAlias && "alias".equals(field)))
+                throw new IllegalArgumentException("Unknown tag option");
+        }
+        if (!node.hasNonNull("nodeId") || !node.get("nodeId").isTextual())
+            throw new IllegalArgumentException("nodeId must be a string");
+        String id = node.get("nodeId").textValue();
         boolean discard = true;
         int deadbandType = 0;
         double deadbandValue = 0;
-        if (id.startsWith("{")) {
-            try {
-                JsonNode node = JSON.readTree(id);
-                java.util.Iterator<String> fields = node.fieldNames();
-                while (fields.hasNext()) {
-                    if (!FIELDS.contains(fields.next()))
-                        throw new IllegalArgumentException("Unknown tag option");
-                }
-                if (!node.hasNonNull("nodeId") || !node.get("nodeId").isTextual())
-                    throw new IllegalArgumentException("nodeId must be a string");
-                id = node.get("nodeId").textValue();
-                if (node.has("samplingIntervalMs")) {
-                    if (!node.get("samplingIntervalMs").isNumber())
-                        throw new IllegalArgumentException("samplingIntervalMs must be numeric");
-                    sampling = node.get("samplingIntervalMs").doubleValue();
-                }
-                if (node.has("queueSize")) {
-                    if (!node.get("queueSize").isIntegralNumber()
-                            || !node.get("queueSize").canConvertToInt())
-                        throw new IllegalArgumentException("queueSize must be an integer");
-                    queue = node.get("queueSize").intValue();
-                }
-                if (node.has("discardOldest")) {
-                    if (!node.get("discardOldest").isBoolean())
-                        throw new IllegalArgumentException("discardOldest must be boolean");
-                    discard = node.get("discardOldest").booleanValue();
-                }
-                if (node.has("deadbandType")) {
-                    if (!node.get("deadbandType").isTextual())
-                        throw new IllegalArgumentException(
-                                "deadbandType must be None, Absolute or Percent");
-                    String type = node.get("deadbandType").textValue();
-                    if ("Absolute".equals(type)) deadbandType = 1;
-                    else if ("Percent".equals(type)) deadbandType = 2;
-                    else if (!"None".equals(type))
-                        throw new IllegalArgumentException(
-                                "deadbandType must be None, Absolute or Percent");
-                }
-                if (node.has("deadbandValue")) {
-                    if (!node.has("deadbandType") || !node.get("deadbandValue").isNumber())
-                        throw new IllegalArgumentException(
-                                "deadbandValue requires deadbandType and a numeric value");
-                    deadbandValue = node.get("deadbandValue").doubleValue();
-                } else if (deadbandType != 0)
-                    throw new IllegalArgumentException(
-                            "deadbandValue is required for Absolute or Percent");
-            } catch (java.io.IOException e) {
-                throw new IllegalArgumentException("Invalid tag JSON");
-            }
+        if (node.has("samplingIntervalMs")) {
+            if (!node.get("samplingIntervalMs").isNumber())
+                throw new IllegalArgumentException("samplingIntervalMs must be numeric");
+            sampling = node.get("samplingIntervalMs").doubleValue();
         }
+        if (node.has("queueSize")) {
+            if (!node.get("queueSize").isIntegralNumber()
+                    || !node.get("queueSize").canConvertToInt())
+                throw new IllegalArgumentException("queueSize must be an integer");
+            queue = node.get("queueSize").intValue();
+        }
+        if (node.has("discardOldest")) {
+            if (!node.get("discardOldest").isBoolean())
+                throw new IllegalArgumentException("discardOldest must be boolean");
+            discard = node.get("discardOldest").booleanValue();
+        }
+        if (node.has("deadbandType")) {
+            if (!node.get("deadbandType").isTextual())
+                throw new IllegalArgumentException(
+                        "deadbandType must be None, Absolute or Percent");
+            String type = node.get("deadbandType").textValue();
+            if ("Absolute".equals(type)) deadbandType = 1;
+            else if ("Percent".equals(type)) deadbandType = 2;
+            else if (!"None".equals(type))
+                throw new IllegalArgumentException(
+                        "deadbandType must be None, Absolute or Percent");
+        }
+        if (node.has("deadbandValue")) {
+            if (!node.has("deadbandType") || !node.get("deadbandValue").isNumber())
+                throw new IllegalArgumentException(
+                        "deadbandValue requires deadbandType and a numeric value");
+            deadbandValue = node.get("deadbandValue").doubleValue();
+        } else if (deadbandType != 0)
+            throw new IllegalArgumentException("deadbandValue is required for Absolute or Percent");
         return fromNodeId(alias, id, sampling, queue, discard, deadbandType, deadbandValue);
     }
 

@@ -10,9 +10,9 @@ ConsumeOPCUA is an Apache NiFi processor that subscribes to OPC UA value changes
 - NiFi Verify connection checks, optional health reports, and record/buffer/FlowFile byte limits.
 - A local secured OPC UA server and NiFi UI for trying the processor.
 
-Maintained under the GitHub identity **paf91**. On both targets NiFi loads the sole processor type `io.github.paf91.nifi.opcua.ConsumeOPCUA` from runtime bundle `io.github.paf91.nifi:nifi-opcua-nar:1.0.5-SNAPSHOT`. Maven identifies the NiFi 1 and NiFi 2 NARs separately. [Maven artifacts](docs/development.md#maven-artifacts)
+Maintained under the GitHub identity **paf91**. On both targets NiFi loads `io.github.paf91.nifi.opcua.ConsumeOPCUA` from runtime bundle `io.github.paf91.nifi:nifi-opcua-nar:1.0.7`. Maven identifies the NiFi 1 and NiFi 2 NARs separately. [Maven artifacts](docs/development.md#maven-artifacts)
 
-Release `1.0.4` retains its original artifact names and `SubscribeOpcUa` type. Migrate existing `SubscribeOpcUa` processors before replacing an older installation. [Processor migration guide](docs/namespace-migration.md)
+For an existing `ConsumeOPCUA` flow, follow the [upgrade and rollback guide](docs/installation.md#upgrade-consumeopcua). If your flow uses `SubscribeOpcUa`, as in version `1.0.4`, follow the [processor migration guide](docs/namespace-migration.md).
 
 This is an independent community project, not an Apache Software Foundation product.
 
@@ -23,9 +23,9 @@ This is an independent community project, not an Apache Software Foundation prod
 | Legacy (default) | 1.23.2 | 8 | 0.6.16 | `mvn clean verify` |
 | Modern | 2.12.0 | 21 | 1.1.8 | `mvn -Pnifi2 clean verify` |
 
-**Development version 1.0.5-SNAPSHOT** adds selectable output fields, NDJSON, timestamp formats, optional batch delay, quality routing, cached tag metadata and JKS/PKCS12 identity/trust stores. It reduces primitive-array encoding allocations and avoids a full NiFi yield while waiting for an asynchronous commit. Default output and in-memory delivery semantics are preserved. See [output](docs/output.md), [changelog](CHANGELOG.md), and the [validation record](docs/validation.md). This development build is not a published release; the last release is 1.0.4.
+Version 1.0.7 refreshes the optional `engineeringUnits` field when a notification carries `SemanticsChanged`. With quality routing enabled and zero batch delay, the processor can commit up to eight measurement FlowFiles in one NiFi session. Health reports count notifications with a server queue overflow flag and show the age of the oldest buffered notification. [Changelog](CHANGELOG.md) · [Output](docs/output.md) · [Diagnostics](docs/diagnostics.md)
 
-Preview 5 passed both Maven suites and standalone real-NiFi smoke tests, including encrypted authentication and username/password without client certificates. Historical Preview 4 binaries also passed a 1,000-tag, 30-minute load phase and legacy two-node failover. Those older load/cluster results do not certify newer binaries. NiFi 2 clustering, multi-day resource testing and representative production-server acceptance remain outstanding.
+The validation record identifies the binaries used for historical smoke, load and failover checks. NiFi 2 clustering, multi-day resource testing and representative production-server acceptance remain outstanding. [Validation record](docs/validation.md)
 
 The versions above are build targets, not recommendations to deploy old NiFi/JDK releases. Do not install the Java 21 NAR into Java 8. Other NiFi versions are not implied to be supported.
 
@@ -35,14 +35,14 @@ Requirements: Maven 3.9.11, JDK 8 for the legacy build or JDK 21 for the modern 
 
 ```sh
 mvn -B -ntp clean verify
-python3 scripts/verify-nar.py nar/target/nifi-opcua-1.23.2-1.0.5-SNAPSHOT.nar 52
+python3 scripts/verify-nar.py nar/target/nifi-opcua-1.23.2-1.0.7.nar 52
 ```
 
 For NiFi 2, use JDK 21:
 
 ```sh
 mvn -B -ntp -Pnifi2 clean verify
-python3 scripts/verify-nar.py nar/target/nifi-opcua-2.12.0-1.0.5-SNAPSHOT.nar 65
+python3 scripts/verify-nar.py nar/target/nifi-opcua-2.12.0-1.0.7.nar 65
 ```
 
 Always clean when changing profiles. Copy the first artifact elsewhere before building the second; `clean` removes previous output. Dependencies are bundled in the NAR; no separate Milo installation is needed.
@@ -53,7 +53,7 @@ CI and the release builder use `-s scripts/maven-ci-settings.xml` to redirect tw
 
 1. Choose the NAR matching your NiFi target and JVM.
 2. Install it using [autoload or a custom NAR directory](docs/installation.md).
-3. Add **ConsumeOPCUA** on the development build. Release 1.0.4 provides **SubscribeOpcUa**. Connect **success** and configure the endpoint, security policy/mode and authentication. Choose client identity files or a keystore for secured channels, then configure the server trust source. An unencrypted endpoint needs no client certificate.
+3. Add **ConsumeOPCUA** from the `1.0.7` bundle. Connect **success** and configure the endpoint, security policy/mode and authentication. Choose client identity files or a keystore for secured channels, then configure the server trust source. An unencrypted endpoint needs no client certificate.
 4. Paste complete NodeIds into **Tags**, then start the processor:
 
 ```text
@@ -79,7 +79,7 @@ Example output:
 
 ## Try it locally
 
-Follow the [demo guide](docs/demo.md) to create a fresh, separate preview at **http://localhost:18080/nifi/** with generated test certificates. Existing persisted previews need the processor migration before using the renamed NAR. The subscription starts disabled, so it does not fill a queue until enabled.
+Create a fresh, separate preview at **http://localhost:18080/nifi/** with generated test certificates. The subscription starts disabled. [Demo guide](docs/demo.md)
 
 ## Delivery limits
 

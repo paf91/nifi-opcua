@@ -4,14 +4,14 @@ Start with `logs/nifi-app.log`, processor bulletins, validation errors and queue
 
 | Symptom | Check |
 |---|---|
-| ConsumeOPCUA is missing | Release 1.0.4 provides only SubscribeOpcUa. Check for the development `nifi-opcua-nar` bundle on every cluster node, its checksum, library/autoload paths and NAR loading errors, then refresh the UI |
+| ConsumeOPCUA is missing | Check for the `nifi-opcua-nar` bundle on every cluster node, its checksum, library/autoload paths and NAR loading errors. Refresh the UI after loading the NAR. Version 1.0.4 provides SubscribeOpcUa |
 | SubscribeOpcUa is unresolved after installing the new NAR | The current NAR provides only ConsumeOPCUA. Follow the [processor migration](namespace-migration.md). Change version does not convert the changed processor type and artifact |
-| Rebuilt SNAPSHOT still behaves like the previous build | For identical `nifi-opcua-nar` coordinates, Change version cannot distinguish builds. Follow the [maintenance replacement procedure](installation.md#replacing-a-build-with-the-same-bundle-coordinates), keep backups outside all scanned directories and restart NiFi |
-| ConsumeOPCUA is unresolved after rollback | Drain or explicitly discard any remaining downstream queued data, then restore a flow backup compatible with the old NAR using the [rollback procedure](namespace-migration.md#rollback). Notifications left in processor memory were lost when NiFi restarted. |
-| Seeder reports an existing demo but its source is unresolved | The seeder does not migrate existing flows. Migrate the persisted preview before using the new NAR, or follow the [fresh, separate demo instructions](demo.md) |
+| Rebuilt NAR still behaves like the previous build | If both builds have identical runtime bundle coordinates, follow the [maintenance replacement procedure](installation.md#replacing-a-build-with-the-same-bundle-coordinates), keep backups outside all scanned directories and restart NiFi |
+| ConsumeOPCUA is unresolved after restoring a SubscribeOpcUa NAR | Drain or explicitly discard any remaining downstream queued data, then restore a flow backup compatible with the old NAR using the [migration rollback procedure](namespace-migration.md#rollback). Any notifications still held in processor memory at restart are lost |
+| Seeder reports an existing demo but its source is unresolved | Restore the bundle referenced by the persisted flow before applying the upgrade or migration for its processor type. To start over in a separate project, follow the [fresh demo instructions](demo.md) |
 | UnsupportedClassVersionError | Wrong NAR/JVM combination; modern needs Java 21 |
 | Processor is restricted | Administrator authorization for filesystem read/write restricted components |
-| Invalid Tags | Complete parseable NodeIds; unique aliases/NodeIds; JSON keys and numeric ranges |
+| Invalid Tags | `Tags line` counts blank lines and comments in the pasted text. For malformed JSON, check the reported line and column when available. `Tags entry` counts array elements from 1. Check for complete NodeIds, unique aliases and NodeIds, valid JSON keys and numeric ranges |
 | File not found / access denied | Absolute paths inside the NiFi host/container; service account permissions |
 | Certificate URI error | During Loading client identity: client certificate must have exactly one absolute URI SAN; leave Application URI unset or match it exactly. During Opening authenticated session: also check that the server's advertised Application URI matches its server certificate URI SAN |
 | Certificate/key mismatch | Use the matching RSA private key and leaf certificate, leaf first in a PEM chain |
@@ -30,7 +30,7 @@ Start with `logs/nifi-app.log`, processor bulletins, validation errors and queue
 | Only initial values | Subscription emits changes, not periodic snapshots of unchanged values |
 | Bad/Uncertain values | Inspect statusCode and the OPC server's node quality; those values are emitted deliberately |
 | Growing queue | Downstream flow stopped or slower than source; stop source when not needed |
-| Drop counter increasing | Local buffer overflow or encoding failure; inspect value sizes, rate and downstream throughput |
+| Drop counter increasing | Check the [local notification drops](#local-notification-drops) in the processor log |
 | Old values after Start | Pending memory records drain first, retaining old source timestamps and endpoint |
 | Unexpected initial values after reconnect | New subscriptions can send current values again; no built-in deduplication |
 | Demo cannot start | Missing legacy NAR/demo classes, Docker subnet conflict, UID 1000 permissions, or lost .env key |
@@ -40,6 +40,14 @@ To isolate a server issue, begin with one known readable NodeId and verified cer
 For discovery failures, supply the server's advertised discovery URL, including its endpoint path. The client may try a `/discovery` suffix after a failed service attempt. Individual operations are bounded; multiple discovery/setup operations can take longer than a single Request Timeout.
 
 If NiFi cannot decrypt existing flow properties after recreating a demo container, restore the original matching `.env` key. Do not overwrite encrypted configuration or delete repositories to hide the error.
+
+## Local notification drops
+
+Check each nonzero count in the `Dropped` message.
+
+- `insufficient buffer capacity` means the buffer ran out of slots or had too few bytes left for the record. Check downstream backpressure, **Notification Buffer Capacity** and **Notification Buffer Bytes**.
+- `exceeded Maximum Record Bytes` counts UTF-8 JSON records that exceeded the per-record limit. Review value sizes and **Output Fields**. Before raising the limit, check the [buffer and FlowFile byte limits](configuration.md#byte-limits-and-diagnostics).
+- `encoding failures` counts other errors converting notifications to JSON. Isolate the affected tag in a test flow and check the value type and selected fields.
 
 ## Server certificate path
 

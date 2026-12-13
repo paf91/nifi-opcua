@@ -1,14 +1,16 @@
 # Migrating to ConsumeOPCUA
 
-The current development build registers only `io.github.paf91.nifi.opcua.ConsumeOPCUA`. It does not register the earlier `SubscribeOpcUa` type. Existing processors must be recreated.
+Use this guide to replace `SubscribeOpcUa` with `ConsumeOPCUA`. You need to recreate each processor and its connections because the processor type and bundle artifact have changed.
 
-| Identity | Earlier public build | Current development build |
+If your flow already uses `ConsumeOPCUA` from `io.github.paf91.nifi:nifi-opcua-nar`, follow the [upgrade instructions](installation.md#upgrade-consumeopcua).
+
+| Identity | Earlier SubscribeOpcUa build | 1.0.7 |
 |---|---|---|
 | NiFi bundle group | `io.github.paf91.nifi` | `io.github.paf91.nifi` |
 | NiFi bundle artifact (`Nar-Id`) | `nifi-opcua-subscriber-nar` | `nifi-opcua-nar` |
 | Processor type | `io.github.paf91.nifi.opcua.SubscribeOpcUa` | `io.github.paf91.nifi.opcua.ConsumeOPCUA` |
 
-Release **1.0.4** keeps its original artifact names and processor type. Earlier development builds and the renamed build can both have version **1.0.5-SNAPSHOT**, but their artifact IDs differ. NiFi stores the full processor type and bundle coordinates with the flow. Replacing a NAR or using **Change version** does not convert the changed type and artifact.
+Version **1.0.4** uses `SubscribeOpcUa`. For a snapshot build, check the processor type and bundle artifact stored in the flow. NiFi uses both identifiers to resolve the processor.
 
 The default Application URI remains `urn:nifi:opcua:subscriber`. This identifies the OPC UA client on the protocol connection. It does not make the old NiFi processor type loadable.
 
@@ -20,7 +22,7 @@ Plan a maintenance window and an ingestion gap from stopping the old source unti
 2. Stop the old source. Before removing it, confirm that its in-memory notifications drained successfully and its downstream queues are empty, or make an explicit decision to discard the remaining memory and queued data under your ingestion policy. Stop alone does not prove a successful drain. Check the drain outcome and remaining buffers on all cluster nodes. If draining cannot finish and data must be retained, keep the old processor and NAR available until the problem is resolved. If discarding queued data, empty the affected queues through NiFi before deleting their connections.
 3. Once the drain or discard decision is complete, remove the old source's connections and processor. Keep the secure backup for rollback.
 4. Stop NiFi on every cluster node. Move the old NAR outside every configured NAR library and autoload directory. Install the matching new NAR on every node, using identical bytes and one copy of its coordinates across all scanned directories. Record its checksum and source commit, then restart NiFi.
-5. Add `ConsumeOPCUA` from bundle `io.github.paf91.nifi:nifi-opcua-nar:1.0.5-SNAPSHOT`. Restore the recorded properties, parameter references, scheduling, execution settings and auto-terminated relationships. Recreate the connections with their recorded settings and reconnect every used relationship. The processor and connections have new IDs. Update permissions, monitoring and API references to those IDs.
+5. Add `ConsumeOPCUA` from bundle `io.github.paf91.nifi:nifi-opcua-nar:1.0.7`. Restore the recorded properties, parameter references, scheduling, execution settings and auto-terminated relationships. Recreate the connections with their recorded settings and reconnect every used relationship. The processor and connections have new IDs. Update permissions, monitoring and API references to those IDs.
 6. Check validation and run Verify. Start the new source and confirm fresh values, quality, timestamps, expected routing and the absence of unexpected bulletins.
 
 Node-local pending memory and custom counters are not migrated. The processor does not recover history or provide lossless failover or exactly-once delivery. Do not edit encrypted flow files with a blind text replacement. See [installation](installation.md) for artifact selection and later replacements of builds with identical new bundle coordinates.

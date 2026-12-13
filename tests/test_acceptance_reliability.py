@@ -3,8 +3,11 @@ from contextlib import redirect_stdout
 import hashlib
 import importlib.util
 import io
+import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -277,6 +280,22 @@ class ControlledCaptureTest(unittest.TestCase):
         harness.capture_content = Mock(side_effect=AssertionError('capture failed'))
         return harness, original
 
+    def test_controlled_phase_restores_queue_limits_while_sink_is_stopped(self):
+        harness, _ = self.controlled_harness()
+        harness.args.tags = 2
+        records = controlled_records() + [record('Tag1', 'ns=2;s=Load.Tag1', 130001)]
+        harness.capture_content = Mock(return_value=(records, 4))
+        events = []
+
+        def record_state(name, state):
+            if name == 'sink':
+                events.append(state)
+
+        harness.state.side_effect = record_state
+        harness.connection_settings.side_effect = lambda limits: events.append(limits['backPressureObjectThreshold'])
+        harness.controlled_content()
+        self.assertEqual(['STOPPED', acceptance.CONTENT_FLOWFILE_LIMIT, 10, 'RUNNING'], events)
+
     def test_controlled_phase_restores_full_configuration_after_failure(self):
         harness, original = self.controlled_harness()
         with self.assertRaisesRegex(AssertionError, 'capture failed'):
@@ -290,6 +309,27 @@ class ControlledCaptureTest(unittest.TestCase):
         harness.connection_settings.assert_called_with({'backPressureObjectThreshold': 10,
                                                        'backPressureDataSizeThreshold': '10 MB'})
         self.assertEqual(call('source', 'RUNNING'), harness.state.call_args_list[-1])
+
+    def test_controlled_phase_leaves_queue_limits_alone_if_sink_cannot_stop(self):
+        harness, _ = self.controlled_harness()
+
+        def wait(phase, *args):
+            if phase == 'sink stopped for controlled content':
+                raise TimeoutError('sink still running')
+
+        harness.wait.side_effect = wait
+        with self.assertRaisesRegex(TimeoutError, 'sink still running'):
+            harness.controlled_content()
+        harness.connection_settings.assert_not_called()
+        harness.state.assert_any_call('sink', 'RUNNING')
+
+    def test_queue_restore_failure_restarts_sink_and_preserves_capture_error(self):
+        harness, _ = self.controlled_harness()
+        harness.connection_settings.side_effect = [None, RuntimeError('queue update failed')]
+        with self.assertRaisesRegex(AssertionError, 'capture failed'):
+            harness.controlled_content()
+        self.assertEqual('queue update failed', harness.report['contentRestoreError'])
+        self.assertEqual(call('sink', 'RUNNING'), harness.state.call_args_list[-1])
 
     def test_restore_failure_does_not_replace_content_failure(self):
         harness, original = self.controlled_harness()
@@ -995,6 +1035,23 @@ class DisposableContainerTest(unittest.TestCase):
 
 
 class AcceptanceMainTest(unittest.TestCase):
+    def test_optimized_python_stops_before_creating_the_lab(self):
+        for flags, optimize in ((['-O'], ''), (['-OO'], ''), ([], '1')):
+            with self.subTest(flags=flags, optimize=optimize), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                script = root / 'scripts' / 'acceptance.py'
+                script.parent.mkdir()
+                shutil.copyfile(acceptance.__file__, script)
+                output = root / 'dist' / 'run'
+                result = subprocess.run(
+                    [sys.executable, *flags, str(script), '--profile', 'nifi2',
+                     '--nar', str(root / 'missing.nar'), '--output', str(output)],
+                    env=dict(os.environ, PYTHONOPTIMIZE=optimize), capture_output=True,
+                    text=True, timeout=15)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn('Python optimization disables acceptance checks', result.stderr)
+                self.assertFalse(output.exists())
+
     def run_main(self, harness, *extra):
         argv = ['acceptance.py', '--profile', 'nifi2', '--nar', '/tmp/example.nar', '--output', '/tmp/example', *extra]
         with patch('sys.argv', argv), patch.object(acceptance, 'Harness', return_value=harness), patch.object(acceptance.signal, 'signal'):

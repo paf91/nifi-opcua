@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.paf91.nifi.opcua;
 
+import static org.eclipse.milo.opcua.stack.core.types.builtin.unsigned.Unsigned.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.fasterxml.jackson.databind.*;
@@ -10,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.*;
 
@@ -71,29 +73,87 @@ class EncodingCompatibilityTest {
 
     @Test
     void directPrimitiveWritersPreserveNumbersAndSpecialValues() throws Exception {
-        Object[] arrays = {
-            new double[] {
-                -0.0, Double.MIN_VALUE, Double.MAX_VALUE, Double.NaN, Double.POSITIVE_INFINITY
-            },
-            new float[] {-0.0f, Float.MIN_VALUE, Float.MAX_VALUE, Float.NEGATIVE_INFINITY},
-            new long[] {Long.MIN_VALUE, Long.MAX_VALUE},
-            new int[] {Integer.MIN_VALUE, Integer.MAX_VALUE},
-            new byte[] {-128, 0, 127},
-            new short[] {Short.MIN_VALUE, Short.MAX_VALUE},
-            new boolean[] {true, false},
-            new int[0],
-            new double[][] {{-0.0, Double.NaN}, {1.0, 2.5}}
-        };
-        ObjectMapper mapper = new ObjectMapper();
-        for (Object array : arrays) {
-            String expected = mapper.writeValueAsString(NotificationJson.normalize(array));
-            JsonNode encoded =
-                    mapper.readTree(
-                            NotificationJson.encode(
-                                    MemoryBoundsTest.TAG, new DataValue(new Variant(array)), 4096));
-            assertEquals(
-                    mapper.readTree(expected), encoded.get("value"), array.getClass().getName());
-        }
+        assertArrayJson(
+                new double[] {
+                    -0.0, Double.MIN_VALUE, Double.MAX_VALUE, Double.NaN, Double.POSITIVE_INFINITY
+                },
+                "[-0.0,4.9E-324,1.7976931348623157E308,\"NaN\",\"Infinity\"]");
+        assertArrayJson(
+                new float[] {-0.0f, Float.MIN_VALUE, Float.MAX_VALUE, Float.NEGATIVE_INFINITY},
+                "[-0.0,1.4E-45,3.4028235E38,\"-Infinity\"]");
+        assertArrayJson(
+                new long[] {Long.MIN_VALUE, Long.MAX_VALUE},
+                "[\"-9223372036854775808\",\"9223372036854775807\"]");
+        assertArrayJson(
+                new int[] {Integer.MIN_VALUE, Integer.MAX_VALUE}, "[-2147483648,2147483647]");
+        assertArrayJson(new byte[] {-128, 0, 127}, "[-128,0,127]");
+        assertArrayJson(new short[] {Short.MIN_VALUE, Short.MAX_VALUE}, "[-32768,32767]");
+        assertArrayJson(new boolean[] {true, false}, "[true,false]");
+        assertArrayJson(new int[0], "[]");
+        assertArrayJson(
+                new double[][] {{-0.0, Double.NaN}, {1.0, 2.5}}, "[[-0.0,\"NaN\"],[1.0,2.5]]");
+    }
+
+    @Test
+    void nestedVariantsPreserveUnsignedIntegerRangesAndNulls() throws Exception {
+        assertArrayJson(
+                new Variant[] {
+                    new Variant(
+                            new Object[] {
+                                ubyte(255),
+                                ushort(65535),
+                                uint(0xffffffffL),
+                                ulong("18446744073709551615")
+                            }),
+                    null,
+                    new Variant(new int[0])
+                },
+                "[[255,65535,4294967295,\"18446744073709551615\"],null,[]]");
+    }
+
+    @Test
+    void localizedTextKeepsFieldOrderAndExplicitNulls() throws Exception {
+        assertRecordJson(
+                new LocalizedText[] {
+                    new LocalizedText(null, "Ω\n"),
+                    new LocalizedText("nl", null),
+                    LocalizedText.NULL_VALUE
+                },
+                "[{\"text\":\"Ω\\n\",\"locale\":null},{\"text\":null,\"locale\":\"nl\"},"
+                        + "{\"text\":null,\"locale\":null}]");
+    }
+
+    @Test
+    void onlyUuidAndStatusCodeUseDisplayEncoding() throws Exception {
+        assertRecordJson(
+                new Object[] {
+                    UUID.fromString("f0782d3f-394f-48b4-80c1-78e71ef53066"),
+                    new Object(),
+                    new char[] {'x', 'Ω'}
+                },
+                "[{\"encoding\":\"display\",\"type\":\"java.util.UUID\","
+                        + "\"text\":\"f0782d3f-394f-48b4-80c1-78e71ef53066\"},"
+                        + "{\"encoding\":\"unsupported\",\"type\":\"java.lang.Object\"},"
+                        + "[{\"encoding\":\"unsupported\",\"type\":\"java.lang.Character\"},"
+                        + "{\"encoding\":\"unsupported\",\"type\":\"java.lang.Character\"}]]");
+        JsonNode status = MemoryBoundsTest.value(StatusCode.GOOD);
+        assertEquals("display", status.get("encoding").textValue());
+        assertEquals(StatusCode.class.getName(), status.get("type").textValue());
+        assertEquals(StatusCode.GOOD.toString(), status.get("text").textValue());
+    }
+
+    private static void assertRecordJson(Object raw, String expectedValue) throws Exception {
+        OutputSettings output = new OutputSettings("tag,value", "JSON Array", "ISO-8601", false, 0);
+        byte[] expected =
+                ("{\"tag\":\"memory\",\"value\":" + expectedValue + "}")
+                        .getBytes(StandardCharsets.UTF_8);
+        assertArrayEquals(
+                expected,
+                NotificationJson.encode(
+                        MemoryBoundsTest.TAG,
+                        new DataValue(new Variant(raw)),
+                        expected.length,
+                        output));
     }
 
     @ParameterizedTest

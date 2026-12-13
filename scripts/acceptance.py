@@ -453,6 +453,7 @@ class Harness:
         connection = self.api(self.node, 'GET', '/connections/' + self.connection)['component']
         original_connection = {key: connection[key] for key in ('backPressureObjectThreshold', 'backPressureDataSizeThreshold')}
         primary_error = None
+        restore_limits = False
         try:
             self.state(self.source, 'STOPPED')
             self.wait('source stopped before controlled content', lambda: self.stopped(self.source))
@@ -461,6 +462,7 @@ class Harness:
             self.state(self.sink, 'STOPPED')
             self.wait('sink stopped for controlled content', lambda: self.stopped(self.sink))
             self.source_properties(properties)
+            restore_limits = True
             self.connection_settings({'backPressureObjectThreshold': CONTENT_FLOWFILE_LIMIT,
                                       'backPressureDataSizeThreshold': '20 MB'})
             self.wait('controlled content settings valid', lambda: self.api(self.node, 'GET', '/processors/' + self.source)
@@ -486,10 +488,14 @@ class Harness:
             try:
                 self.state(self.source, 'STOPPED')
                 self.wait('source stopped before restoring full load', lambda: self.stopped(self.source), 15)
-                self.state(self.sink, 'RUNNING')
+                try:
+                    # NiFi 1 rejects this connection update while the destination is running.
+                    if restore_limits:
+                        self.connection_settings(original_connection)
+                finally:
+                    self.state(self.sink, 'RUNNING')
                 self.wait('controlled content drained', lambda: self.queue_count_now() == 0)
                 self.source_properties(original)
-                self.connection_settings(original_connection)
                 self.wait('full load settings restored', lambda: self.api(self.node, 'GET', '/processors/' + self.source)
                           ['component']['validationStatus'] == 'VALID')
                 self.state(self.source, 'RUNNING')
@@ -935,6 +941,9 @@ def main():
                         help='Optional per-node ceiling on sampled JVM totalThreads during the soak (integer metric)')
     parser.add_argument('--etl-only', action='store_true', help='Run default delivery and ETL output/configuration checks instead of recovery/load scenarios')
     args = parser.parse_args()
+    if not __debug__:
+        parser.error('Python optimization disables acceptance checks. '
+                     'Unset PYTHONOPTIMIZE and run without -O or -OO.')
     if not 1 <= args.tags <= 10000 or args.seconds < 0:
         parser.error('tags must be 1..10000 and seconds must be nonnegative')
     def interrupted(signum, frame):

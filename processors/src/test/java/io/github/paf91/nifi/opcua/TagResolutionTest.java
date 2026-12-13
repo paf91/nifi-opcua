@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 class TagResolutionTest {
@@ -101,7 +102,9 @@ class TagResolutionTest {
     void resolvesAgainWithoutRelabelingRetainedRecords() throws Exception {
         List<TagDefinition> configured =
                 TagList.parse(
-                        "minute | nsu=urn:example:minute;s=Temperature\nreal | ns=2;s=Temperature",
+                        "minute | nsu=urn:example:minute;s=Temperature\n"
+                                + "real | ns=2;s=Temperature\n"
+                                + "flow | nsu=urn:example:minute;s=Flow",
                         Collections.emptyMap(),
                         1000,
                         10);
@@ -113,12 +116,13 @@ class TagResolutionTest {
                             STANDARD,
                             "urn:server",
                             "urn:example:realtime",
-                            "urn:another",
+                            "urn:server",
                             "urn:example:minute"
                         });
         assertEquals("ns=3;s=Temperature", first.get(0).nodeId().toParseableString());
         assertEquals("ns=4;s=Temperature", next.get(0).nodeId().toParseableString());
         assertEquals(first.get(1).nodeId(), next.get(1).nodeId());
+        assertEquals(new NodeId(4, "Flow"), next.get(2).nodeId());
         assertThrows(IllegalStateException.class, () -> configured.get(0).nodeId());
         com.fasterxml.jackson.databind.JsonNode record =
                 new ObjectMapper()
@@ -135,6 +139,82 @@ class TagResolutionTest {
                                 NotificationJson.encode(
                                         first.get(1), new DataValue(new Variant(42))))
                         .has("configuredNodeId"));
+    }
+
+    @Test
+    void reportsConflictsAndUnresolvedUrisInTagOrder() {
+        String[] namespaces = {STANDARD, "urn:dup", "urn:dup", "urn:dup", "urn:pump"};
+        String missing = "missing | nsu=urn:missing;s=A";
+        String ambiguous = "ambiguous | nsu=urn:dup;s=A";
+        assertResolutionError(
+                namespaces,
+                "fixed | ns=4;s=A\npump | nsu=urn:pump;s=A\n" + missing,
+                "Tags 'fixed' and 'pump' resolve to the same NodeId ns=4;s=A");
+        assertResolutionError(
+                namespaces,
+                missing + "\n" + ambiguous,
+                "Tag 'missing': Server NamespaceArray does not contain urn:missing");
+        assertResolutionError(
+                namespaces,
+                ambiguous + "\n" + missing,
+                "Tag 'ambiguous': Ambiguous namespace URI: urn:dup");
+    }
+
+    @Test
+    void acceptsTheLastUInt16NamespaceIndexAndRejectsOverflow() {
+        String[] namespaces = new String[65537];
+        namespaces[65535] = "urn:last";
+        namespaces[65536] = "urn:overflow";
+        String tags = "fixed | ns=1;s=A\nlast | nsu=urn:last;s=B";
+        List<TagDefinition> configured = TagList.parse(tags, Collections.emptyMap(), 1000, 10);
+        assertEquals(
+                new NodeId(65535, "B"),
+                TagResolver.resolve(configured, namespaces).get(1).nodeId());
+        assertResolutionError(
+                namespaces,
+                tags + "\noverflow | nsu=urn:overflow;s=C",
+                "Tag 'overflow': Namespace index exceeds UInt16");
+    }
+
+    private static void assertResolutionError(String[] namespaces, String tags, String expected) {
+        List<TagDefinition> configured = TagList.parse(tags, Collections.emptyMap(), 1000, 10);
+        assertEquals(
+                expected,
+                assertThrows(
+                                IllegalArgumentException.class,
+                                () -> TagResolver.resolve(configured, namespaces))
+                        .getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"s=Tank Ω\"\\", "b=AQI="})
+    void boundsConfiguredNodeIdWithoutTheResolvedNodeId(String identifier) throws Exception {
+        String id = "nsu=urn:meter%3B%2520;" + identifier;
+        TagDefinition tag = TagDefinition.parse("x", id, 100, 10);
+        DataValue value = new DataValue(new Variant(42));
+        OutputSettings projected =
+                new OutputSettings(
+                        "tag,configuredNodeId,value", "JSON Array", "ISO-8601", false, 0);
+        byte[] expected =
+                ("{\"tag\":\"x\",\"configuredNodeId\":" + quote(id) + ",\"value\":42}")
+                        .getBytes(StandardCharsets.UTF_8);
+        assertThrows(
+                NotificationJson.RecordTooLargeException.class,
+                () -> tag.address().text(id.length() - 1));
+        assertArrayEquals(
+                expected, NotificationJson.encode(tag, value, expected.length, projected));
+        assertThrows(
+                NotificationJson.RecordTooLargeException.class,
+                () -> NotificationJson.encode(tag, value, expected.length - 1, projected));
+        assertThrows(
+                NotificationJson.RecordTooLargeException.class,
+                () -> tag.address().text(id.length() - 1));
+
+        OutputSettings compact =
+                new OutputSettings("tag,value", "JSON Array", "ISO-8601", false, 0);
+        byte[] shortRecord = "{\"tag\":\"x\",\"value\":42}".getBytes(StandardCharsets.UTF_8);
+        assertArrayEquals(
+                shortRecord, NotificationJson.encode(tag, value, shortRecord.length, compact));
     }
 
     @Test

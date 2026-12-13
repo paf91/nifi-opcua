@@ -1,30 +1,31 @@
 # Installation, upgrade and rollback
 
-The current development branch builds **1.0.5-SNAPSHOT** with processor type `io.github.paf91.nifi.opcua.ConsumeOPCUA` and bundle `io.github.paf91.nifi:nifi-opcua-nar:1.0.5-SNAPSHOT`. It provides no `SubscribeOpcUa` compatibility type. Existing installations need the [processor migration](namespace-migration.md) before replacing their old NAR.
+Version **1.0.7** provides `io.github.paf91.nifi.opcua.ConsumeOPCUA` in bundle `io.github.paf91.nifi:nifi-opcua-nar:1.0.7`. For an existing flow, choose the procedure that matches the processor type.
 
-Release **1.0.4** retains its original `SubscribeOpcUa` type and artifact names. Its installation and upgrade instructions remain below.
+- [Upgrade ConsumeOPCUA](#upgrade-consumeopcua) using NiFi's **Change version**.
+- [Migrate SubscribeOpcUa](namespace-migration.md) by recreating the processor and its connections.
 
 [Configuration reference](configuration.md) · [Troubleshooting](troubleshooting.md)
 
 ## Pick the artifact
 
-Development build:
+Version 1.0.7
 
 | Target | Artifact |
 |---|---|
-| NiFi 1.23.2 / Java 8 | `nifi-opcua-1.23.2-1.0.5-SNAPSHOT.nar` |
-| NiFi 2.12.0 / Java 21 | `nifi-opcua-2.12.0-1.0.5-SNAPSHOT.nar` |
+| NiFi 1.23.2 / Java 8 | `nifi-opcua-1.23.2-1.0.7.nar` |
+| NiFi 2.12.0 / Java 21 | `nifi-opcua-2.12.0-1.0.7.nar` |
 
 When obtaining a NAR from a Maven repository, select the artifact ID for the NiFi target. Both files report the same runtime `Nar-Id` to NiFi. [Maven artifacts](development.md#maven-artifacts)
 
-Released version 1.0.4:
+Earlier version 1.0.4 (`SubscribeOpcUa`)
 
 | Target | Artifact |
 |---|---|
 | NiFi 1.23.2 / Java 8 | `nifi-opcua-subscriber-1.23.2-1.0.4.nar` |
 | NiFi 2.12.0 / Java 21 | `nifi-opcua-subscriber-2.12.0-1.0.4.nar` |
 
-Build from source or obtain a tested CI/release artifact. Check the SHA-256 against the accompanying checksum manifest. A filename containing SNAPSHOT is not a unique release identity: keep the source commit and checksum with every deployment. Do not unpack the NAR or install individual dependency JARs.
+Build from the 1.0.7 source or obtain the corresponding NAR for your target. Check the SHA-256 against the accompanying checksum manifest. Keep the source commit and checksum with every deployment, especially when comparing snapshot builds with the same filename. Install the complete NAR.
 
 ## First installation using autoload
 
@@ -38,7 +39,7 @@ nifi.nar.working.directory=/opt/nifi/work/nar/
 
 copy the complete NAR into `/opt/nifi/extensions`. Stage it outside the watched directory, then move the completed file into place (use the same filesystem for an atomic rename). NiFi's service account needs read access and directory traversal permission.
 
-Wait for NiFi to load the extension, refresh the browser, and search for **ConsumeOPCUA** in Add Processor for the development build, or **SubscribeOpcUa** for release 1.0.4. First-time autoload does not require restart. Do not put files into `work/nar`: it is managed by NiFi. Keep only one copy of each bundle's coordinates across all configured NAR library and autoload directories.
+Wait for NiFi to load the extension, refresh the browser, and search for **ConsumeOPCUA** in Add Processor for 1.0.7, or **SubscribeOpcUa** for 1.0.4. First-time autoload does not require restart. Do not put files into `work/nar`: it is managed by NiFi. Keep only one copy of each bundle's coordinates across all configured NAR library and autoload directories.
 
 ## Installation using a custom library
 
@@ -63,11 +64,20 @@ These mechanisms are documented in the [NiFi 1.23.2 administration guide](https:
 
 ## Upgrade
 
-The move from `SubscribeOpcUa` to `ConsumeOPCUA` changes both the stored processor type and the bundle artifact. Follow the [processor migration](namespace-migration.md), which recreates processors and connections. **Change version** does not perform this migration, even when the old and new builds both use version `1.0.5-SNAPSHOT`.
+Moving from `SubscribeOpcUa` to `ConsumeOPCUA` changes both the stored processor type and the bundle artifact. Recreate the processors and connections using the [processor migration](namespace-migration.md).
 
-For an installed `ConsumeOPCUA`, use **Change version** only for a target with the same processor type and NiFi runtime bundle group and artifact ID. Stop and drain in-memory notifications before changing versions, or explicitly accept their loss. Back up the flow and installed NAR, deploy the target to every cluster node, check properties and relationships, run Verify, and confirm fresh data after starting.
+### Upgrade ConsumeOPCUA
 
-When upgrading an earlier development build, check Sign channels that offer only plaintext username tokens. The default password-protection setting rejects those tokens. On None/None, a supported encrypted token takes priority across all matching endpoints and requires server trust under Full or Certificate validation. [Password-protection migration checks](configuration.md#password-protection-migration)
+Use **Change version** when the installed processor is `ConsumeOPCUA` and its bundle is an earlier version of `io.github.paf91.nifi:nifi-opcua-nar`. If both NARs have the same bundle version, follow [Replacing a build with the same bundle coordinates](#replacing-a-build-with-the-same-bundle-coordinates).
+
+Before upgrading, compare the SHA-256 checksum of the installed NAR across all cluster nodes. Resolve any differences before proceeding. Back up the installed NAR and the flow configuration for rollback.
+
+1. Stop `ConsumeOPCUA` and confirm that the in-memory buffer has drained and pending commits have finished on every node. A version change can discard remaining notifications. Resolve any remaining data or explicitly accept the loss under your ingestion policy.
+2. Install the matching `1.0.7` NAR alongside the previous NAR on every node. Use autoload or restart NiFi if using a custom library. Check that the new NAR has the same checksum on every node and both versions are loaded.
+3. In the stopped processor's context menu, select **Change version**, choose **1.0.7**, and confirm the selected runtime bundle. Check properties, relationships and validation, then run **Verify**.
+4. Start the processor and confirm fresh values and expected routing. Keep the previous NAR available for rollback. [NiFi component version instructions](https://nifi.apache.org/nifi-docs/user-guide.html#changing-component-versions)
+
+When migrating from an older build that predates **Allow Unencrypted Password**, check Sign channels that offer only plaintext username tokens. The default password-protection setting rejects those tokens. On None/None, a supported encrypted token takes priority across all matching endpoints and requires server trust under Full or Certificate validation. [Password-protection migration checks](configuration.md#password-protection-migration)
 
 ### Upgrading the earlier processor to release 1.0.4
 
@@ -83,7 +93,7 @@ These steps apply to the earlier GitHub-aligned `SubscribeOpcUa` type and `nifi-
 
 ## Replacing a build with the same bundle coordinates
 
-After migrating or installing the new artifact, use this procedure to replace one `io.github.paf91.nifi:nifi-opcua-nar:1.0.5-SNAPSHOT` build with another. **Change version** cannot distinguish builds with identical group, artifact and version. The earlier `nifi-opcua-subscriber-nar:1.0.5-SNAPSHOT` has a different artifact and requires the processor migration above.
+Use this procedure to replace one build with another that has the same NiFi runtime bundle group, artifact and version. For example, use it for two snapshot builds that both identify as `io.github.paf91.nifi:nifi-opcua-nar:1.0.5-SNAPSHOT`. NiFi's **Change version** menu distinguishes bundles by their coordinates.
 
 1. Record the installed NAR's SHA-256 and source commit, and back up the flow configuration and properties securely.
 2. Stop the source. Confirm that its memory buffer drained successfully, resolve any remaining records, or explicitly decide to discard them before restarting NiFi.
@@ -95,7 +105,17 @@ Do not delete repositories or NiFi's working directories as a routine upgrade st
 
 ## Rollback
 
-A rollback from `ConsumeOPCUA` to the earlier type requires the previous NAR and a compatible flow backup. First stop the new source and successfully drain its memory and downstream queues, or explicitly decide to discard their remaining data. Follow the [migration rollback procedure](namespace-migration.md#rollback). **Change version** does not restore the old processor type or artifact.
+### Roll back ConsumeOPCUA
+
+Stop and drain the `1.0.7` processor as described in [Upgrade ConsumeOPCUA](#upgrade-consumeopcua). On every node, compare the previous NAR's SHA-256 with the backup. If it differs, follow [Replacing a build with the same bundle coordinates](#replacing-a-build-with-the-same-bundle-coordinates) to restore the backup. If the previous NAR is missing, reinstall the backup. Confirm that both versions are loaded on every node before proceeding.
+
+On the stopped processor, use **Change version** to select the previous bundle version. Check the saved properties and relationships, run **Verify**, then start the processor and confirm fresh values.
+
+### Restore SubscribeOpcUa
+
+A rollback from `ConsumeOPCUA` to `SubscribeOpcUa` requires the previous NAR and a compatible flow backup. First stop the new source and successfully drain its memory and downstream queues, or explicitly decide to discard their remaining data. [Migration rollback procedure](namespace-migration.md#rollback)
+
+### Restore a build with the same bundle coordinates
 
 For a rollback between builds with identical `nifi-opcua-nar` coordinates, use the maintenance replacement procedure above with the previous NAR. NiFi repositories and flow backups must remain consistent. Do not roll them back independently or delete caches and repositories to resolve a missing processor type. A NAR rollback does not restore notifications lost from memory.
 

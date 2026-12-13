@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.0.7
+
+### Subscription and delivery
+
+- Refresh `engineeringUnits` when a notification carries `SemanticsChanged`. If the field is selected, the flagged record and subsequent records for that tag report null units until the lookup succeeds. Buffered records keep their original units. [Tag metadata](docs/output.md#optional-cached-tag-metadata)
+- With **Route by Quality** enabled and **Maximum Batch Delay (ms)** set to zero, commit up to eight consecutive groups in one scheduled NiFi session. Each FlowFile uses one relationship. The groups share the record and byte limits. Delivery stops at the first unavailable route. If the commit fails, the processor retries all groups in that session. [Quality routing](docs/output.md#quality-routing-and-optional-batching)
+- On NiFi 1, start with up to 100 monitored items per request if the server rejects the optional `MaxMonitoredItemsPerCall` read with `Bad_ServiceUnsupported` or `Bad_UserAccessDenied`. Creating monitored items still requires permission. [Startup and shutdown](docs/operations.md#startup-and-shutdown)
+- Reduce allocations when parsing tag lists and encoding arrays. Reuse namespace lookups during subscription setup. Reuse JSON buffers when a record fills them exactly. Skip scalar encoding when the remaining buffer space cannot fit even a minimal record.
+
+### Diagnostics
+
+- Report notification gaps observed by the client without assuming the server failed to replay data. The NiFi counter and `serverDataLossEvents` field keep their existing meanings. [Connection diagnostics](docs/diagnostics.md)
+- Add `serverQueueOverflowNotifications` and `buffer.oldestQueuedAgeMs` to health reports. These fields count notifications carrying the server overflow flag and report the age of the oldest buffered record, including records pending commit. [Diagnostic fields](docs/diagnostics.md)
+- Break down local drops in the `Dropped` log message by cause. Counts cover insufficient buffer capacity, records exceeding **Maximum Record Bytes** and JSON encoding failures. [Local notification drops](docs/troubleshooting.md#local-notification-drops)
+- Show the failed stage and **Server Certificate Validation** mode first in **Verify** results. If Milo reports zero trusted certificates for **PKI Directory**, the message directs you to place approved trust anchors in `trusted/certs/`, one certificate per file. [Connection diagnostics](docs/diagnostics.md)
+- Show the line and column of JSON syntax errors in **Tags** when available. `Tags entry` counts JSON array elements from 1. `Tags line` counts plain text lines, including blank lines and comments. [Troubleshooting](docs/troubleshooting.md)
+
+### Upgrading
+
+Stop and drain `ConsumeOPCUA` before using **Change version**. Keep the installed NAR for rollback. Flows that use `SubscribeOpcUa` require processor migration. [Upgrade and rollback](docs/installation.md#upgrade-consumeopcua) · [Processor migration](docs/namespace-migration.md)
+
 ## 1.0.5-SNAPSHOT — Efficient encoding and configurable ETL output (unreleased)
 
 - Rename the sole processor type to `io.github.paf91.nifi.opcua.ConsumeOPCUA` and remove `SubscribeOpcUa`. Existing processors must be recreated with new IDs and connections using the [migration procedure](docs/namespace-migration.md). NiFi's Change version does not migrate the changed type and bundle artifact.

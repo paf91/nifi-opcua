@@ -82,7 +82,7 @@ jobs:
           PROFILE: ${{ matrix.profile }}
           BYTECODE: ${{ matrix.bytecode }}
         run: |
-          NAR="nar/target/nifi-opcua-$NIFI_TARGET-1.0.5-SNAPSHOT.nar"
+          NAR="nar/target/nifi-opcua-$NIFI_TARGET-1.0.7.nar"
           python3 scripts/verify-interop-tests.py processors/target/surefire-reports --profile "$PROFILE"
           python3 scripts/verify-nar.py "$NAR" "$BYTECODE"
           python3 scripts/nar-inventory.py "$NAR" --output nar/target/dependency-inventory.json

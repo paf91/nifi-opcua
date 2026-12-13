@@ -61,8 +61,8 @@ nifi1-java8:
   script:
     - mvn -s scripts/maven-ci-settings.xml -e -B -ntp "-DargLine=-Xms128m -Xmx1024m" -Pnifi1 clean verify
     - python3 scripts/verify-interop-tests.py processors/target/surefire-reports --profile nifi1
-    - python3 scripts/verify-nar.py nar/target/nifi-opcua-1.23.2-1.0.5-SNAPSHOT.nar 52
-    - python3 scripts/nar-inventory.py nar/target/nifi-opcua-1.23.2-1.0.5-SNAPSHOT.nar --output nar/target/dependency-inventory.json
+    - python3 scripts/verify-nar.py nar/target/nifi-opcua-1.23.2-1.0.7.nar 52
+    - python3 scripts/nar-inventory.py nar/target/nifi-opcua-1.23.2-1.0.7.nar --output nar/target/dependency-inventory.json
     - python3 scripts/check-advisories.py nar/target/dependency-inventory.json --output nar/target/advisory-report.json
     - mvn -s scripts/maven-ci-settings.xml -e -B -ntp "-DargLine=-Xms128m -Xmx1024m" -f demo/pom.xml clean package
 nifi2-java21:
@@ -71,8 +71,8 @@ nifi2-java21:
   script:
     - mvn -s scripts/maven-ci-settings.xml -e -B -ntp "-DargLine=-Xms128m -Xmx1024m" -Pnifi2 -Dnifi.version=2.12.0 clean verify
     - python3 scripts/verify-interop-tests.py processors/target/surefire-reports --profile nifi2
-    - python3 scripts/verify-nar.py nar/target/nifi-opcua-2.12.0-1.0.5-SNAPSHOT.nar 65
-    - python3 scripts/nar-inventory.py nar/target/nifi-opcua-2.12.0-1.0.5-SNAPSHOT.nar --output nar/target/dependency-inventory.json
+    - python3 scripts/verify-nar.py nar/target/nifi-opcua-2.12.0-1.0.7.nar 65
+    - python3 scripts/nar-inventory.py nar/target/nifi-opcua-2.12.0-1.0.7.nar --output nar/target/dependency-inventory.json
     - python3 scripts/check-advisories.py nar/target/dependency-inventory.json --output nar/target/advisory-report.json
 nifi2-java25:
   extends: nifi2-java21

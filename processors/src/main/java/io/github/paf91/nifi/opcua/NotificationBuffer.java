@@ -9,6 +9,7 @@ import java.util.concurrent.TimeoutException;
 
 /** Peek before commit: callbacks can append, but cannot evict an uncommitted batch. */
 final class NotificationBuffer {
+    private static final int MAX_SCHEDULED_FLOWFILES = 8;
     private final int capacity;
     private final long byteCapacity;
     private final int maximumRecordBytes;
@@ -28,6 +29,16 @@ final class NotificationBuffer {
             this.value = value;
             this.relationship = relationship;
             received = System.nanoTime();
+        }
+    }
+
+    static final class Batch {
+        final Relationship relationship;
+        final List<byte[]> records;
+
+        private Batch(Relationship relationship, int expectedRecords) {
+            this.relationship = relationship;
+            records = expectedRecords > 0 ? new ArrayList<>(expectedRecords) : new ArrayList<>();
         }
     }
 
@@ -108,24 +119,61 @@ final class NotificationBuffer {
     }
 
     synchronized List<byte[]> reserve(int maximum, long maximumBytes) {
-        if (reserved) return Collections.emptyList();
-        List<byte[]> batch = new ArrayList<>();
-        long encoded = output.ndjson ? 0 : 2;
-        Relationship relationship = nextRelationship();
+        List<Batch> batches = reserveBatches(maximum, maximumBytes, 1, null);
+        return batches.isEmpty() ? Collections.emptyList() : batches.get(0).records;
+    }
+
+    synchronized List<Batch> reserveScheduled(
+            int maximum, long maximumBytes, Set<Relationship> available) {
+        int maximumBatches =
+                output.routeQuality && output.batchDelayNanos == 0 ? MAX_SCHEDULED_FLOWFILES : 1;
+        return reserveBatches(maximum, maximumBytes, maximumBatches, available);
+    }
+
+    private List<Batch> reserveBatches(
+            int maximum, long maximumBytes, int maximumBatches, Set<Relationship> available) {
+        if (reserved || queue.isEmpty()) return Collections.emptyList();
+        List<Batch> batches = new ArrayList<>(1);
+        Batch batch = null;
+        int count = 0;
+        long encoded = 0;
+        long batchBytes = 0;
         for (Entry item : queue) {
-            long addition = item.value.length + (output.ndjson || !batch.isEmpty() ? 1L : 0L);
-            if (batch.size() == maximum
-                    || addition > maximumBytes - encoded
-                    || !item.relationship.equals(relationship)) break;
-            batch.add(item.value);
+            boolean newBatch = batch == null || !item.relationship.equals(batch.relationship);
+            long addition = item.value.length + (newBatch && !output.ndjson ? 2L : 1L);
+            if (count == maximum || addition > maximumBytes - encoded) {
+                // Leave the last run for the next session if its own FlowFile could take more.
+                if (!newBatch && batches.size() > 1 && addition <= maximumBytes - batchBytes)
+                    batches.remove(batches.size() - 1);
+                break;
+            }
+            if (newBatch) {
+                if (batches.size() == maximumBatches
+                        || (available != null && !available.contains(item.relationship))) break;
+                long framingBytes = queue.size() + (output.ndjson ? 0L : 1L);
+                int expectedRecords =
+                        relationshipTransitions == 0 && bytes <= maximumBytes - framingBytes
+                                ? Math.min(maximum, queue.size())
+                                : 0;
+                batch = new Batch(item.relationship, expectedRecords);
+                batches.add(batch);
+                batchBytes = 0;
+            }
+            batch.records.add(item.value);
+            count++;
             encoded += addition;
+            batchBytes += addition;
         }
-        reserved = !batch.isEmpty();
-        return batch;
+        reserved = !batches.isEmpty();
+        return batches;
     }
 
     synchronized Relationship nextRelationship() {
         return queue.isEmpty() ? ConsumeOPCUA.SUCCESS : queue.getFirst().relationship;
+    }
+
+    synchronized boolean headBlocked(Set<Relationship> available) {
+        return !queue.isEmpty() && !available.contains(queue.getFirst().relationship);
     }
 
     /** Wait on notifications/commit completion, never poll at a zero scheduling period. */
@@ -200,6 +248,12 @@ final class NotificationBuffer {
         state.put("bytes", bytes);
         state.put("byteCapacity", byteCapacity);
         state.put("peakBytes", peakBytes);
+        state.put(
+                "oldestQueuedAgeMs",
+                queue.isEmpty()
+                        ? null
+                        : TimeUnit.NANOSECONDS.toMillis(
+                                System.nanoTime() - queue.getFirst().received));
         state.put("reserved", reserved);
         return state;
     }

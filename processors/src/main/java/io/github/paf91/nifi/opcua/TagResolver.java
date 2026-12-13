@@ -23,12 +23,20 @@ final class TagResolver {
     }
 
     static List<TagDefinition> resolve(List<TagDefinition> tags, String[] namespaces) {
-        List<TagDefinition> resolved = new ArrayList<>();
+        List<TagDefinition> resolved = new ArrayList<>(tags.size());
         Map<NodeId, String> seen = new HashMap<>();
+        boolean useIndex = tags.size() > 1 && namespaces != null && namespaces.length > 4;
+        Map<String, Integer> indexes = null;
         for (TagDefinition tag : tags) {
+            TagAddress address = tag.address();
+            String uri = address.namespaceUri();
             NodeId id;
             try {
-                id = tag.address().resolve(namespaces);
+                if (!useIndex || uri == null) id = address.resolve(namespaces);
+                else {
+                    if (indexes == null) indexes = namespaceIndexes(tags, namespaces);
+                    id = address.resolve(indexes.get(uri));
+                }
             } catch (IllegalArgumentException e) {
                 throw new IllegalArgumentException("Tag '" + tag.alias() + "': " + e.getMessage());
             }
@@ -44,5 +52,24 @@ final class TagResolver {
             resolved.add(tag.resolved(id));
         }
         return resolved;
+    }
+
+    private static Map<String, Integer> namespaceIndexes(
+            List<TagDefinition> tags, String[] namespaces) {
+        Map<String, Integer> indexes = new HashMap<>();
+        for (TagDefinition tag : tags) {
+            String uri = tag.address().namespaceUri();
+            if (uri != null) indexes.put(uri, TagAddress.MISSING);
+        }
+        // Record ambiguous matches here and report errors in configured tag order.
+        if (namespaces != null) {
+            for (int i = 0; i < namespaces.length; i++) {
+                String uri = namespaces[i];
+                Integer previous = indexes.get(uri);
+                if (previous != null)
+                    indexes.put(uri, previous == TagAddress.MISSING ? i : TagAddress.AMBIGUOUS);
+            }
+        }
+        return indexes;
     }
 }

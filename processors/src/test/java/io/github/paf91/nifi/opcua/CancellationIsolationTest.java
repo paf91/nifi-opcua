@@ -168,7 +168,7 @@ class CancellationIsolationTest {
         processor.start(runner.getProcessContext());
         NotificationBuffer destination = new NotificationBuffer(10, 4096, 1024);
         ConnectionAttempt generation = new ConnectionAttempt();
-        DataValue value = new DataValue(new Variant(42));
+        DataValue value = new DataValue(new Variant(42), new StatusCode(0x0480L), null, null);
         ExecutorService workers = Executors.newFixedThreadPool(2);
         Future<?> callback =
                 workers.submit(
@@ -193,5 +193,10 @@ class CancellationIsolationTest {
                 processor
                         .diagnosticSnapshot(runner.getProcessContext())
                         .get("notificationsDropped"));
+        assertEquals(
+                0L,
+                processor
+                        .diagnosticSnapshot(runner.getProcessContext())
+                        .get("serverQueueOverflowNotifications"));
     }
 }

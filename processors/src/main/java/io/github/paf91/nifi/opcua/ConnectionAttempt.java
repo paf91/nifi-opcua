@@ -2,20 +2,28 @@
 package io.github.paf91.nifi.opcua;
 
 import java.util.concurrent.*;
+import java.util.function.LongSupplier;
 
 /** One connection generation; cancellation also fences late callbacks. */
 final class ConnectionAttempt {
     final NotificationBuffer destination;
+    private final LongSupplier clock;
     private boolean staged;
     private volatile boolean cancelled;
     private Thread blockingThread;
+    private EngineeringUnitsRefresh unitsRefresh;
 
     ConnectionAttempt() {
         this(null);
     }
 
     ConnectionAttempt(NotificationBuffer destination) {
+        this(destination, System::nanoTime);
+    }
+
+    ConnectionAttempt(NotificationBuffer destination, LongSupplier clock) {
         this.destination = destination;
+        this.clock = clock;
         staged = destination != null;
     }
 
@@ -25,9 +33,18 @@ final class ConnectionAttempt {
         staged = false;
     }
 
+    synchronized void registerUnitsRefresh(EngineeringUnitsRefresh refresh) {
+        check();
+        unitsRefresh = refresh;
+    }
+
     synchronized void cancel() {
         cancelled = true;
         if (blockingThread != null) blockingThread.interrupt();
+        if (unitsRefresh != null) {
+            unitsRefresh.stop();
+            unitsRefresh = null;
+        }
         if (staged) {
             destination.discard();
             staged = false;
@@ -53,19 +70,26 @@ final class ConnectionAttempt {
         return action.get();
     }
 
+    long nanoTime() {
+        return clock.getAsLong();
+    }
+
     <T> T await(CompletableFuture<T> future, long timeoutMillis) throws Exception {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        return awaitUntil(future, nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis));
+    }
+
+    <T> T awaitUntil(CompletableFuture<T> future, long deadline) throws Exception {
         try {
             while (true) {
                 check();
-                long remaining = deadline - System.nanoTime();
+                long remaining = deadline - nanoTime();
                 if (remaining <= 0) throw new TimeoutException("OPC UA operation timed out");
                 try {
                     return future.get(
                             Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(50)),
                             TimeUnit.NANOSECONDS);
                 } catch (TimeoutException e) {
-                    if (System.nanoTime() >= deadline) throw e;
+                    if (nanoTime() >= deadline) throw e;
                 }
             }
         } catch (Exception e) {

@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.paf91.nifi.opcua;
 
+import static io.github.paf91.nifi.opcua.EncodingCompatibilityTest.assertArrayJson;
+
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -14,11 +16,14 @@ import org.apache.nifi.processor.ProcessSessionFactory;
 import org.apache.nifi.processor.Relationship;
 import org.apache.nifi.processor.exception.ProcessException;
 import org.apache.nifi.processor.io.OutputStreamCallback;
+import org.apache.nifi.util.MockFlowFile;
 import org.apache.nifi.util.TestRunner;
 import org.eclipse.milo.opcua.stack.core.types.builtin.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 import java.util.*;
 import java.util.concurrent.*;
@@ -29,6 +34,279 @@ class DeliveryContractTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final TagDefinition TAG =
             TagDefinition.parse("test", ProcessorTest.NODE, 100, 10);
+
+    @ParameterizedTest
+    @ValueSource(strings = {"JSON Array", "NDJSON"})
+    void scheduledDeliverySettlesAtMostEightHomogeneousRunsPerSession(String format)
+            throws Exception {
+        ConsumeOPCUA p = new ProcessorTest.OfflineProcessor();
+        TestRunner r = routedRunner(p, format);
+        p.start(r.getProcessContext());
+        try {
+            for (int i = 10; i < 20; i++)
+                offer(p, i, i % 2 == 0 ? StatusCode.GOOD : StatusCode.BAD);
+            Relationship good = ConsumeOPCUA.SUCCESS, bad = ConsumeOPCUA.BAD;
+            triggerAndVerifyTransfers(p, r, good, bad, good, bad, good, bad, good, bad);
+            assertEquals(2, buffer(p, r).get("records"));
+            r.assertTransferCount(good, 4);
+            r.assertTransferCount(bad, 4);
+            triggerAndVerifyTransfers(p, r, good, bad);
+            assertEquals(0, buffer(p, r).get("records"));
+            for (int i = 0; i < 5; i++) {
+                assertFlow(r, good, i, format, 10 + 2 * i);
+                assertFlow(r, bad, i, format, 11 + 2 * i);
+            }
+        } finally {
+            p.stop();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"JSON Array", "NDJSON"})
+    void aggregateRecordLimitLeavesTheNextWholeRunForAnotherTrigger(String format)
+            throws Exception {
+        ConsumeOPCUA p = new ProcessorTest.OfflineProcessor();
+        TestRunner r = routedRunner(p, format);
+        r.setProperty(ConsumeOPCUA.BATCH, "4");
+        p.start(r.getProcessContext());
+        try {
+            offer(p, 10, StatusCode.GOOD);
+            offer(p, 11, StatusCode.GOOD);
+            offer(p, 12, StatusCode.BAD);
+            offer(p, 13, StatusCode.UNCERTAIN);
+            offer(p, 14, StatusCode.UNCERTAIN);
+            offer(p, 15, StatusCode.GOOD);
+            triggerAndVerifyTransfers(p, r, ConsumeOPCUA.SUCCESS, ConsumeOPCUA.BAD);
+            assertEquals(3, buffer(p, r).get("records"));
+            triggerAndVerifyTransfers(p, r, ConsumeOPCUA.UNCERTAIN, ConsumeOPCUA.SUCCESS);
+            assertFlow(r, ConsumeOPCUA.SUCCESS, 0, format, 10, 11);
+            assertFlow(r, ConsumeOPCUA.BAD, 0, format, 12);
+            assertFlow(r, ConsumeOPCUA.UNCERTAIN, 0, format, 13, 14);
+            assertFlow(r, ConsumeOPCUA.SUCCESS, 1, format, 15);
+        } finally {
+            p.stop();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"JSON Array,true", "JSON Array,false", "NDJSON,true", "NDJSON,false"})
+    void aggregateByteLimitIncludesAllFramingAndKeepsTheNextRunWhole(String format, boolean exact)
+            throws Exception {
+        ConsumeOPCUA p = new ProcessorTest.OfflineProcessor();
+        TestRunner r = routedRunner(p, format);
+        int framedBytes = batchContent(format, 10).length() + batchContent(format, 11, 12).length();
+        r.setProperty(ConsumeOPCUA.RECORD_BYTES, "32");
+        r.setProperty(ConsumeOPCUA.BATCH_BYTES, Integer.toString(framedBytes - (exact ? 0 : 1)));
+        p.start(r.getProcessContext());
+        try {
+            offer(p, 10, StatusCode.GOOD);
+            offer(p, 11, StatusCode.BAD);
+            offer(p, 12, StatusCode.BAD);
+            if (exact) {
+                triggerAndVerifyTransfers(p, r, ConsumeOPCUA.SUCCESS, ConsumeOPCUA.BAD);
+            } else {
+                triggerAndVerifyTransfers(p, r, ConsumeOPCUA.SUCCESS);
+                assertEquals(2, buffer(p, r).get("records"));
+                triggerAndVerifyTransfers(p, r, ConsumeOPCUA.BAD);
+            }
+            assertFlow(r, ConsumeOPCUA.SUCCESS, 0, format, 10);
+            assertFlow(r, ConsumeOPCUA.BAD, 0, format, 11, 12);
+        } finally {
+            p.stop();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"JSON Array", "NDJSON"})
+    void availableRoutesDoNotBypassABlockedMiddleRun(String format) throws Exception {
+        ConsumeOPCUA p = new ProcessorTest.OfflineProcessor();
+        TestRunner r = routedRunner(p, format);
+        p.start(r.getProcessContext());
+        try {
+            offer(p, 10, StatusCode.GOOD);
+            offer(p, 11, StatusCode.BAD);
+            offer(p, 12, StatusCode.GOOD);
+            r.setRelationshipUnavailable(ConsumeOPCUA.BAD);
+            triggerAndVerifyTransfers(p, r, ConsumeOPCUA.SUCCESS);
+            p.onTrigger(r.getProcessContext(), r.getProcessSessionFactory());
+            r.assertTransferCount(ConsumeOPCUA.SUCCESS, 1);
+            r.assertTransferCount(ConsumeOPCUA.BAD, 0);
+            assertEquals(2, buffer(p, r).get("records"));
+            r.setRelationshipAvailable(ConsumeOPCUA.BAD);
+            triggerAndVerifyTransfers(p, r, ConsumeOPCUA.BAD, ConsumeOPCUA.SUCCESS);
+            assertFlow(r, ConsumeOPCUA.SUCCESS, 0, format, 10);
+            assertFlow(r, ConsumeOPCUA.BAD, 0, format, 11);
+            assertFlow(r, ConsumeOPCUA.SUCCESS, 1, format, 12);
+        } finally {
+            p.stop();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"JSON Array", "NDJSON"})
+    void failureDuringTheSecondTransferRollsBackTheWholeGroup(String format) throws Exception {
+        ConsumeOPCUA p = new ProcessorTest.OfflineProcessor();
+        TestRunner r = routedRunner(p, format);
+        p.start(r.getProcessContext());
+        try {
+            offer(p, 10, StatusCode.GOOD);
+            offer(p, 11, StatusCode.BAD);
+            ProcessSession session = spy(r.getProcessSessionFactory().createSession());
+            IllegalStateException failure = new IllegalStateException("second transfer failed");
+            doThrow(failure).when(session).transfer(any(FlowFile.class), eq(ConsumeOPCUA.BAD));
+            ProcessException result =
+                    assertThrows(
+                            ProcessException.class,
+                            () ->
+                                    p.onTrigger(
+                                            r.getProcessContext(),
+                                            (ProcessSessionFactory) () -> session));
+            assertSame(failure, result.getCause());
+            verifyTransfers(session, ConsumeOPCUA.SUCCESS, ConsumeOPCUA.BAD);
+            verify(session, never()).commitAsync(any(Runnable.class), any());
+            verify(session).rollback();
+            r.assertTransferCount(ConsumeOPCUA.SUCCESS, 0);
+            r.assertTransferCount(ConsumeOPCUA.BAD, 0);
+            assertEquals(2, buffer(p, r).get("records"));
+            assertEquals(false, buffer(p, r).get("reserved"));
+            triggerAndVerifyTransfers(p, r, ConsumeOPCUA.SUCCESS, ConsumeOPCUA.BAD);
+            assertFlow(r, ConsumeOPCUA.SUCCESS, 0, format, 10);
+            assertFlow(r, ConsumeOPCUA.BAD, 0, format, 11);
+        } finally {
+            p.stop();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"JSON Array", "NDJSON"})
+    void groupCommitFailureAcrossRestartRetriesAndIgnoresLateCallbacks(String format)
+            throws Exception {
+        ConsumeOPCUA p = new ProcessorTest.OfflineProcessor();
+        TestRunner r = routedRunner(p, format);
+        r.setAllowSynchronousSessionCommits(true);
+        p.start(r.getProcessContext());
+        try {
+            offer(p, 10, StatusCode.GOOD);
+            offer(p, 11, StatusCode.BAD);
+            offer(p, 12, StatusCode.GOOD);
+            PendingCommit original = new PendingCommit(r);
+            p.onTrigger(r.getProcessContext(), (ProcessSessionFactory) () -> original.session);
+            verifyTransfers(
+                    original.session, ConsumeOPCUA.SUCCESS, ConsumeOPCUA.BAD, ConsumeOPCUA.SUCCESS);
+            verify(original.session).commitAsync(any(Runnable.class), any());
+            assertPending(p, r, 3);
+
+            p.stop();
+            r.setProperty(ConsumeOPCUA.QUALITY_ROUTING, "false");
+            p.start(r.getProcessContext());
+            ProcessSession blocked = spy(r.getProcessSessionFactory().createSession());
+            p.onTrigger(r.getProcessContext(), (ProcessSessionFactory) () -> blocked);
+            verify(blocked, never()).create();
+            assertPending(p, r, 3);
+            original.fail();
+            assertEquals(3, buffer(p, r).get("records"));
+            assertEquals(false, buffer(p, r).get("reserved"));
+            r.assertTransferCount(ConsumeOPCUA.SUCCESS, 0);
+            r.assertTransferCount(ConsumeOPCUA.BAD, 0);
+
+            PendingCommit retry = new PendingCommit(r);
+            p.onTrigger(r.getProcessContext(), (ProcessSessionFactory) () -> retry.session);
+            verifyTransfers(
+                    retry.session, ConsumeOPCUA.SUCCESS, ConsumeOPCUA.BAD, ConsumeOPCUA.SUCCESS);
+            verify(retry.session).commitAsync(any(Runnable.class), any());
+            original.committed.get().run();
+            original.failed.get().accept(new IllegalStateException("duplicate failure"));
+            assertPending(p, r, 3);
+            retry.session.commit();
+            retry.committed.get().run();
+            retry.committed.get().run();
+            retry.failed.get().accept(new IllegalStateException("late failure"));
+            assertEquals(0, buffer(p, r).get("records"));
+            p.onTrigger(r.getProcessContext(), r.getProcessSessionFactory());
+            r.assertTransferCount(ConsumeOPCUA.SUCCESS, 2);
+            r.assertTransferCount(ConsumeOPCUA.BAD, 1);
+            assertFlow(r, ConsumeOPCUA.SUCCESS, 0, format, 10);
+            assertFlow(r, ConsumeOPCUA.BAD, 0, format, 11);
+            assertFlow(r, ConsumeOPCUA.SUCCESS, 1, format, 12);
+        } finally {
+            p.stop();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,0", "true,60000"})
+    void delayedOrUnroutedDeliveryKeepsOneBatchPerTrigger(boolean routed, int delay)
+            throws Exception {
+        ConsumeOPCUA p = new ProcessorTest.OfflineProcessor();
+        String format = "JSON Array";
+        TestRunner r = routedRunner(p, format);
+        r.setProperty(ConsumeOPCUA.QUALITY_ROUTING, Boolean.toString(routed));
+        r.setProperty(ConsumeOPCUA.BATCH_DELAY, Integer.toString(delay));
+        r.setProperty(ConsumeOPCUA.BATCH, "2");
+        p.start(r.getProcessContext());
+        try {
+            offer(p, 10, StatusCode.GOOD);
+            offer(p, 11, StatusCode.BAD);
+            offer(p, 12, StatusCode.GOOD);
+            triggerAndVerifyTransfers(p, r, ConsumeOPCUA.SUCCESS);
+            if (routed) {
+                assertFlow(r, ConsumeOPCUA.SUCCESS, 0, format, 10);
+                triggerAndVerifyTransfers(p, r, ConsumeOPCUA.BAD);
+                assertFlow(r, ConsumeOPCUA.BAD, 0, format, 11);
+                p.onTrigger(r.getProcessContext(), r.getProcessSessionFactory());
+                assertEquals(1, buffer(p, r).get("records"));
+            } else {
+                assertFlow(r, ConsumeOPCUA.SUCCESS, 0, format, 10, 11);
+                triggerAndVerifyTransfers(p, r, ConsumeOPCUA.SUCCESS);
+                assertFlow(r, ConsumeOPCUA.SUCCESS, 1, format, 12);
+            }
+        } finally {
+            p.stop();
+        }
+    }
+
+    private static TestRunner routedRunner(ConsumeOPCUA processor, String format) {
+        TestRunner runner = ProcessorTest.configured(processor);
+        runner.setProperty(ConsumeOPCUA.QUALITY_ROUTING, "true");
+        runner.setProperty(ConsumeOPCUA.OUTPUT_FORMAT, format);
+        runner.setProperty(ConsumeOPCUA.OUTPUT_FIELDS, "tag,value");
+        runner.setProperty(ConsumeOPCUA.STOP_DRAIN_TIMEOUT, "0");
+        return runner;
+    }
+
+    private static void offer(ConsumeOPCUA processor, int value, StatusCode status) {
+        processor.acceptForTest(TAG, new DataValue(new Variant(value), status, null, null));
+    }
+
+    private static void triggerAndVerifyTransfers(
+            ConsumeOPCUA p, TestRunner r, Relationship... routes) {
+        ProcessSession session = spy(r.getProcessSessionFactory().createSession());
+        p.onTrigger(r.getProcessContext(), (ProcessSessionFactory) () -> session);
+        verifyTransfers(session, routes);
+        verify(session).commitAsync(any(Runnable.class), any());
+    }
+
+    private static void verifyTransfers(ProcessSession session, Relationship... routes) {
+        ArgumentCaptor<Relationship> captured = ArgumentCaptor.forClass(Relationship.class);
+        verify(session, times(routes.length)).transfer(any(FlowFile.class), captured.capture());
+        assertEquals(Arrays.asList(routes), captured.getAllValues());
+    }
+
+    private static void assertFlow(
+            TestRunner runner, Relationship route, int index, String format, int... values) {
+        MockFlowFile flow = runner.getFlowFilesForRelationship(route).get(index);
+        flow.assertAttributeEquals("opcua.output.format", format);
+        flow.assertContentEquals(batchContent(format, values));
+    }
+
+    private static String batchContent(String format, int... values) {
+        StringJoiner result =
+                format.equals("NDJSON")
+                        ? new StringJoiner("\n", "", "\n")
+                        : new StringJoiner(",", "[", "]");
+        for (int value : values) result.add("{\"tag\":\"test\",\"value\":" + value + "}");
+        return result.toString();
+    }
 
     @ParameterizedTest
     @ValueSource(strings = {"create", "write", "attributes", "provenance", "transfer", "commit"})
@@ -480,23 +758,17 @@ class DeliveryContractTest {
 
     @Test
     void preservesArrayIntegersBytesAndNonFiniteValues() throws Exception {
+        assertArrayJson(
+                new long[] {Long.MIN_VALUE, Long.MAX_VALUE},
+                "[\"-9223372036854775808\",\"9223372036854775807\"]");
+        assertArrayJson(new int[][] {{1, 2}, {3, 4}}, "[[1,2],[3,4]]");
+        assertArrayJson(
+                new double[] {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY},
+                "[\"NaN\",\"Infinity\",\"-Infinity\"]");
         assertEquals(
-                "[\"-9223372036854775808\",\"9223372036854775807\"]",
-                JSON.writeValueAsString(
-                        NotificationJson.normalize(new long[] {Long.MIN_VALUE, Long.MAX_VALUE})));
-        assertEquals(
-                "[[1,2],[3,4]]",
-                JSON.writeValueAsString(NotificationJson.normalize(new int[][] {{1, 2}, {3, 4}})));
-        assertEquals(
-                "[\"NaN\",\"Infinity\",\"-Infinity\"]",
-                JSON.writeValueAsString(
-                        NotificationJson.normalize(
-                                new double[] {
-                                    Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY
-                                })));
-        assertEquals("AQID", NotificationJson.normalize(new ByteString(new byte[] {1, 2, 3})));
-        assertEquals("", NotificationJson.normalize(new ByteString(new byte[0])));
-        assertNull(NotificationJson.normalize(new ByteString(null)));
+                "AQID", MemoryBoundsTest.value(new ByteString(new byte[] {1, 2, 3})).textValue());
+        assertEquals("", MemoryBoundsTest.value(new ByteString(new byte[0])).textValue());
+        assertTrue(MemoryBoundsTest.value(new ByteString(null)).isNull());
     }
 
     @Test

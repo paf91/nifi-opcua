@@ -13,6 +13,7 @@ import org.apache.nifi.processor.exception.ProcessException;
 import org.apache.nifi.processor.util.StandardValidators;
 import org.eclipse.milo.opcua.stack.core.UaExceptionStatus;
 import org.eclipse.milo.opcua.stack.core.types.builtin.DataValue;
+import org.eclipse.milo.opcua.stack.core.types.builtin.StatusCode;
 
 import java.util.*;
 import java.util.concurrent.CancellationException;
@@ -637,12 +638,15 @@ public class ConsumeOPCUA extends AbstractSessionFactoryProcessor implements Ver
     private long bufferBatchBytes;
     private boolean replaceBufferWhenDrained;
     private final AtomicBoolean recovery = new AtomicBoolean();
-    private final AtomicLong dropped = new AtomicLong();
+    private final AtomicLong pendingCapacityDrops = new AtomicLong();
+    private final AtomicLong pendingOversized = new AtomicLong();
+    private final AtomicLong pendingEncodingErrors = new AtomicLong();
     private final AtomicLong dataLost = new AtomicLong();
     private final AtomicLong oversized = new AtomicLong();
     private final AtomicLong encodingErrors = new AtomicLong();
     private final AtomicLong totalDropped = new AtomicLong();
     private final AtomicLong totalDataLost = new AtomicLong();
+    private final AtomicLong serverQueueOverflowNotifications = new AtomicLong();
     private final AtomicLong connectionAttempts = new AtomicLong();
     private final AtomicLong successfulConnections = new AtomicLong();
     private volatile ConnectionDiagnostics diagnostics = new ConnectionDiagnostics();
@@ -926,14 +930,17 @@ public class ConsumeOPCUA extends AbstractSessionFactoryProcessor implements Ver
                 settings,
                 (tag, value) -> accept(destination, tag, value, generation),
                 () -> generation.ifActive(() -> recovery.set(true)),
-                () ->
-                        generation.ifActive(
-                                () -> {
-                                    dataLost.incrementAndGet();
-                                    totalDataLost.incrementAndGet();
-                                }),
+                () -> recordDataLoss(generation),
                 generation,
                 diagnostics);
+    }
+
+    void recordDataLoss(ConnectionAttempt generation) {
+        generation.ifActive(
+                () -> {
+                    dataLost.incrementAndGet();
+                    totalDataLost.incrementAndGet();
+                });
     }
 
     private static OpcSettings settings(ProcessContext context) {
@@ -1018,6 +1025,7 @@ public class ConsumeOPCUA extends AbstractSessionFactoryProcessor implements Ver
             Map<String, String> attributes) {
         ConnectionDiagnostics report =
                 new ConnectionDiagnostics(value -> redact(context, value), true);
+        report.stage("Configuration");
         report.trustSource(context.getProperty(SERVER_TRUST_SOURCE).getValue());
         ConnectionAttempt generation = new ConnectionAttempt();
         ConfigVerificationResult.Builder result =
@@ -1032,17 +1040,30 @@ public class ConsumeOPCUA extends AbstractSessionFactoryProcessor implements Ver
                                             context,
                                             report.trustExplanation(null) + report.snapshot()));
         } catch (Exception e) {
+            Map<String, Object> snapshot = report.snapshot();
+            String header =
+                    "Verification failed. Stage = "
+                            + snapshot.get("stage")
+                            + ". Server Certificate Validation = "
+                            + verificationMode(context)
+                            + ". ";
             result.outcome(ConfigVerificationResult.Outcome.FAILED)
                     .explanation(
-                            failureDescription(context, e)
+                            redact(context, header)
+                                    + failureDescription(context, e)
                                     + "; "
-                                    + redact(
-                                            context,
-                                            report.trustExplanation(e) + report.snapshot()));
+                                    + redact(context, report.trustExplanation(e) + snapshot));
         } finally {
             generation.cancel();
         }
         return Collections.singletonList(result.build());
+    }
+
+    private static String verificationMode(ProcessContext context) {
+        String selected = context.getProperty(SERVER_CERTIFICATE_VALIDATION).getValue();
+        for (ServerCertificateValidation mode : ServerCertificateValidation.values())
+            if (mode.value().equals(selected)) return mode.value();
+        return "unavailable";
     }
 
     private static Map<String, String> individualTags(Map<PropertyDescriptor, String> properties) {
@@ -1071,29 +1092,21 @@ public class ConsumeOPCUA extends AbstractSessionFactoryProcessor implements Ver
         if (generation != null && (generation.isCancelled() || !running || !ownsSubscription()))
             return;
         int limit = destination.encodingLimit();
-        if (limit == 0) {
-            acceptIfActive(generation, () -> recordDrop(false, false));
-            return;
+        byte[] record = null;
+        boolean tooLarge = false;
+        boolean encodingFailure = false;
+        if (limit > 0
+                && (limit == destination.maximumRecordBytes()
+                        || !NotificationJson.tooLittleSpaceForScalar(value, limit))) {
+            try {
+                record = encodeNotification(tag, value, limit, destination.output);
+            } catch (Exception e) {
+                boolean sizeLimit = isOversized(e);
+                tooLarge = sizeLimit && limit == destination.maximumRecordBytes();
+                encodingFailure = !sizeLimit;
+            }
         }
-        try {
-            // Encoding runs outside the cancellation monitor. Only final admission is fenced.
-            byte[] record = encodeNotification(tag, value, limit, destination.output);
-            acceptIfActive(
-                    generation,
-                    () -> {
-                        if (!destination.offer(
-                                record, destination.output.relationship(value.getStatusCode())))
-                            recordDrop(false, false);
-                    });
-        } catch (Exception e) {
-            boolean sizeLimit = isOversized(e);
-            acceptIfActive(
-                    generation,
-                    () ->
-                            recordDrop(
-                                    sizeLimit && limit == destination.maximumRecordBytes(),
-                                    !sizeLimit));
-        }
+        admitIfActive(generation, destination, value, record, tooLarge, encodingFailure);
     }
 
     byte[] encodeNotification(TagDefinition tag, DataValue value, int limit, OutputSettings output)
@@ -1101,7 +1114,23 @@ public class ConsumeOPCUA extends AbstractSessionFactoryProcessor implements Ver
         return NotificationJson.encode(tag, value, limit, output);
     }
 
-    private void acceptIfActive(ConnectionAttempt generation, Runnable admission) {
+    private void admitIfActive(
+            ConnectionAttempt generation,
+            NotificationBuffer destination,
+            DataValue value,
+            byte[] record,
+            boolean tooLarge,
+            boolean encodingFailure) {
+        Runnable admission =
+                () -> {
+                    StatusCode status = value == null ? null : value.getStatusCode();
+                    // The Overflow bit indicates lost queued values only for DataValue InfoType.
+                    if (status != null && (status.getValue() & 0x0C80L) == 0x0480L)
+                        serverQueueOverflowNotifications.incrementAndGet();
+                    if (record == null
+                            || !destination.offer(record, destination.output.relationship(status)))
+                        recordDrop(tooLarge, encodingFailure);
+                };
         if (generation == null) admission.run();
         else
             generation.ifActive(
@@ -1111,13 +1140,36 @@ public class ConsumeOPCUA extends AbstractSessionFactoryProcessor implements Ver
     }
 
     private void recordDrop(boolean tooLarge, boolean encodingFailure) {
-        dropped.incrementAndGet();
         totalDropped.incrementAndGet();
-        if (tooLarge) oversized.incrementAndGet();
-        if (encodingFailure) encodingErrors.incrementAndGet();
+        if (tooLarge) {
+            oversized.incrementAndGet();
+            pendingOversized.incrementAndGet();
+        } else if (encodingFailure) {
+            encodingErrors.incrementAndGet();
+            pendingEncodingErrors.incrementAndGet();
+        } else {
+            pendingCapacityDrops.incrementAndGet();
+        }
+    }
+
+    private void reportLocalDrops(ProcessSession session) {
+        long capacity = pendingCapacityDrops.getAndSet(0);
+        long tooLarge = pendingOversized.getAndSet(0);
+        long failures = pendingEncodingErrors.getAndSet(0);
+        long lost = capacity + tooLarge + failures;
+        if (lost == 0) return;
+        if (session != null) session.adjustCounter("OPC UA notifications dropped", lost, true);
+        getLogger()
+                .error(
+                        "Dropped {} OPC UA notifications locally"
+                                + (session == null ? " before stop" : "")
+                                + " (insufficient buffer capacity = {}, exceeded Maximum Record"
+                                + " Bytes = {}, encoding failures = {})",
+                        new Object[] {lost, capacity, tooLarge, failures});
     }
 
     private static boolean isOversized(Throwable error) {
+        if (error instanceof NotificationJson.RecordTooLargeException) return true;
         Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause())
             if (cause instanceof NotificationJson.RecordTooLargeException) return true;
@@ -1202,6 +1254,7 @@ public class ConsumeOPCUA extends AbstractSessionFactoryProcessor implements Ver
         report.put("oversizedNotifications", oversized.get());
         report.put("encodingFailures", encodingErrors.get());
         report.put("serverDataLossEvents", totalDataLost.get());
+        report.put("serverQueueOverflowNotifications", serverQueueOverflowNotifications.get());
         report.put("lastFailure", lastFailure);
         report.put("connection", current);
         if (buffer != null) {
@@ -1298,22 +1351,13 @@ public class ConsumeOPCUA extends AbstractSessionFactoryProcessor implements Ver
                 nextRetry = System.nanoTime() + context.getProperty(RETRY).asInteger() * 1000000L;
             }
             if (!running || !ownsSubscription()) return;
-            long lost = dropped.getAndSet(0);
-            if (lost > 0) {
-                session.adjustCounter("OPC UA notifications dropped", lost, true);
-                getLogger()
-                        .error(
-                                "Dropped {} OPC UA notifications due to local buffer overflow or"
-                                        + " encoding failure",
-                                new Object[] {lost});
-            }
+            reportLocalDrops(session);
             long gaps = dataLost.getAndSet(0);
             if (gaps > 0) {
                 session.adjustCounter("OPC UA server data loss events", gaps, true);
                 getLogger()
                         .error(
-                                "OPC UA server could not republish notifications ({} events); there"
-                                        + " is a data gap",
+                                "OPC UA client detected gaps in notifications (loss events = {})",
                                 new Object[] {gaps});
             }
             final NotificationBuffer pending = buffer;
@@ -1334,32 +1378,31 @@ public class ConsumeOPCUA extends AbstractSessionFactoryProcessor implements Ver
                 return;
             }
             if (!running || !ownsSubscription()) return;
-            Relationship destination = pending.nextRelationship();
-            if (pending.size() > 0 && !context.getAvailableRelationships().contains(destination)) {
-                context.yield();
-                return;
-            }
             final DiagnosticSchedule reportSchedule = diagnosticSchedule;
             final int diagnosticInterval = context.getProperty(DIAGNOSTICS_INTERVAL).asInteger();
             boolean submitted = false;
             AtomicBoolean settled = new AtomicBoolean();
-            List<byte[]> records = Collections.emptyList();
+            List<NotificationBuffer.Batch> batches = Collections.emptyList();
             boolean emitDiagnostic = false;
             try {
-                records =
-                        ready
-                                ? pending.reserve(batchSize, bufferBatchBytes)
-                                : Collections.emptyList();
+                if (ready || pending.size() > 0) {
+                    Set<Relationship> available = context.getAvailableRelationships();
+                    if (ready)
+                        batches = pending.reserveScheduled(batchSize, bufferBatchBytes, available);
+                    if (batches.isEmpty() && pending.headBlocked(available)) {
+                        context.yield();
+                        return;
+                    }
+                }
                 emitDiagnostic =
                         diagnosticInterval > 0
                                 && (reportSchedule.next == 0
                                         || System.nanoTime() - reportSchedule.next >= 0)
                                 && diagnosticsPending.compareAndSet(false, true);
-                if (records.isEmpty() && !emitDiagnostic) {
+                if (batches.isEmpty() && !emitDiagnostic) {
                     if (pending.size() == 0) context.yield();
                     return;
                 }
-                final int recordCount = records.size();
                 final boolean diagnosticClaimed = emitDiagnostic;
                 if (emitDiagnostic) {
                     byte[] report =
@@ -1373,16 +1416,19 @@ public class ConsumeOPCUA extends AbstractSessionFactoryProcessor implements Ver
                     diagnostic = session.putAllAttributes(diagnostic, diagnosticAttributes);
                     session.transfer(diagnostic, DIAGNOSTICS);
                 }
-                if (!records.isEmpty()) {
+                int written = 0;
+                for (NotificationBuffer.Batch batch : batches) {
                     NotificationBatch.write(
                             session,
-                            records,
+                            batch.records,
                             bufferEndpoint,
                             bufferSecurityPolicy,
                             bufferSecurityMode,
                             pending.output,
-                            destination);
+                            batch.relationship);
+                    written += batch.records.size();
                 }
+                final int recordCount = written;
                 session.commitAsync(
                         () -> {
                             if (settled.compareAndSet(false, true)) {
@@ -1413,7 +1459,7 @@ public class ConsumeOPCUA extends AbstractSessionFactoryProcessor implements Ver
                         if (cleanup != e) e.addSuppressed(cleanup);
                     } finally {
                         if (settled.compareAndSet(false, true)) {
-                            if (!records.isEmpty()) pending.release();
+                            if (!batches.isEmpty()) pending.release();
                             if (emitDiagnostic) diagnosticsPending.set(false);
                         }
                     }
@@ -1443,12 +1489,7 @@ public class ConsumeOPCUA extends AbstractSessionFactoryProcessor implements Ver
                                 + " Start and drained before the next subscription; lost if the JVM"
                                 + " exits or processor is removed before commit",
                             new Object[] {remaining, outcome});
-        long lost = dropped.getAndSet(0);
-        if (lost > 0)
-            getLogger()
-                    .error(
-                            "{} additional notifications were dropped before stop",
-                            new Object[] {lost});
+        reportLocalDrops(null);
     }
 
     private String drainBuffered() {

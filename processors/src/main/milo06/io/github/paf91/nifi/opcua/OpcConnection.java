@@ -21,6 +21,7 @@ import org.eclipse.milo.opcua.stack.core.AttributeId;
 import org.eclipse.milo.opcua.stack.core.Identifiers;
 import org.eclipse.milo.opcua.stack.core.StatusCodes;
 import org.eclipse.milo.opcua.stack.core.UaException;
+import org.eclipse.milo.opcua.stack.core.UaServiceFaultException;
 import org.eclipse.milo.opcua.stack.core.security.*;
 import org.eclipse.milo.opcua.stack.core.types.builtin.*;
 import org.eclipse.milo.opcua.stack.core.types.builtin.unsigned.UInteger;
@@ -162,22 +163,26 @@ final class OpcConnection implements AutoCloseable {
                 diagnostics.namespaceUnavailable();
             }
             List<TagDefinition> resolvedTags = TagResolver.resolve(settings.tags(), namespaces);
+            final BiConsumer<TagDefinition, DataValue> notifications;
             if (settings.output().metadata()) {
                 final OpcUaClient metadataClient = client;
-                resolvedTags =
+                TagMetadataReader metadata =
                         new TagMetadataReader(
-                                        attempt,
-                                        settings.requestTimeout(),
-                                        requests ->
-                                                metadataClient.read(
-                                                        0.0, TimestampsToReturn.Neither, requests),
-                                        metadataClient::translateBrowsePaths,
-                                        metadataClient.getNamespaceTable(),
-                                        extension ->
-                                                extension.decode(
-                                                        metadataClient
-                                                                .getStaticSerializationContext()))
-                                .load(resolvedTags, settings.output(), diagnostics);
+                                attempt,
+                                settings.requestTimeout(),
+                                requests ->
+                                        metadataClient.read(
+                                                0.0, TimestampsToReturn.Neither, requests),
+                                metadataClient::translateBrowsePaths,
+                                metadataClient.getNamespaceTable(),
+                                extension ->
+                                        extension.decode(
+                                                metadataClient.getStaticSerializationContext()));
+                resolvedTags = metadata.load(resolvedTags, settings.output(), diagnostics);
+                notifications =
+                        metadata.refreshUnitsOnChange(consumer, settings.output(), diagnostics);
+            } else {
+                notifications = consumer;
             }
             diagnostics.stage("Creating subscription and monitored items");
             client.getSubscriptionManager()
@@ -222,7 +227,7 @@ final class OpcConnection implements AutoCloseable {
                         ifActive(() -> diagnostics.notification(value));
                         // The consumer fences final queue admission; encoding must not hold
                         // the monitor used to cancel a connection.
-                        if (active && !attempt.isCancelled()) consumer.accept(tag, value);
+                        if (active && !attempt.isCancelled()) notifications.accept(tag, value);
                     },
                     attempt,
                     timeout,
@@ -268,14 +273,7 @@ final class OpcConnection implements AutoCloseable {
             ConnectionDiagnostics diagnostics)
             throws Exception {
         attempt.check();
-        DataValue limit =
-                attempt.await(
-                        client.readValue(
-                                0.0,
-                                TimestampsToReturn.Neither,
-                                Identifiers
-                                        .Server_ServerCapabilities_OperationLimits_MaxMonitoredItemsPerCall),
-                        timeout);
+        DataValue limit = readMonitoredItemLimit(client, attempt, timeout);
         // This optional property can be absent or unreadable. Keep our cap in that case.
         int batchSize = 100;
         if (limit != null
@@ -363,6 +361,54 @@ final class OpcConnection implements AutoCloseable {
             }
             offset += chunk.size();
         }
+    }
+
+    private static DataValue readMonitoredItemLimit(
+            OpcUaClient client, ConnectionAttempt attempt, long timeout) throws Exception {
+        long deadline = attempt.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
+        // Await a dependent future so cancellation leaves Milo's shared session future intact.
+        NodeId token =
+                attempt.awaitUntil(
+                        client.getSession().thenApply(session -> session.getAuthenticationToken()),
+                        deadline);
+        ReadValueId limit =
+                new ReadValueId(
+                        Identifiers
+                                .Server_ServerCapabilities_OperationLimits_MaxMonitoredItemsPerCall,
+                        AttributeId.Value.uid(),
+                        null,
+                        QualifiedName.NULL_VALUE);
+        ReadRequest request =
+                new ReadRequest(
+                        client.newRequestHeader(token),
+                        0.0,
+                        TimestampsToReturn.Neither,
+                        new ReadValueId[] {limit});
+        if (deadline - attempt.nanoTime() <= 0)
+            throw new TimeoutException("OPC UA operation timed out");
+        CompletableFuture<ReadResponse> read =
+                attempt.callIfActive(() -> client.<ReadResponse>sendRequest(request));
+        ReadResponse response;
+        try {
+            response = attempt.awaitUntil(read, deadline);
+        } catch (ExecutionException e) {
+            attempt.check();
+            if (!(e.getCause() instanceof UaServiceFaultException)) throw e;
+            UaServiceFaultException fault = (UaServiceFaultException) e.getCause();
+            UInteger handle = fault.getServiceFault().getResponseHeader().getRequestHandle();
+            long status = fault.getStatusCode().getValue();
+            // A handshake fault can have the same status, but carries a zero handle.
+            if (handle != null
+                    && handle.longValue() != 0
+                    && handle.equals(request.getRequestHeader().getRequestHandle())
+                    && (status == StatusCodes.Bad_ServiceUnsupported
+                            || status == StatusCodes.Bad_UserAccessDenied)) return null;
+            throw e;
+        }
+        DataValue[] results = response.getResults();
+        if (results == null || results.length == 0)
+            throw new IllegalStateException("Server returned no MaxMonitoredItemsPerCall result");
+        return results[0];
     }
 
     private static String[] readNamespaces(

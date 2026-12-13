@@ -39,7 +39,8 @@ final class NotificationJson {
                 generator.writeStringField("nodeId", tag.nodeIdText(maximumBytes));
             if (tag.address().namespaceUri() != null) {
                 if (settings.includes(OutputSettings.Field.configuredNodeId))
-                    generator.writeStringField("configuredNodeId", tag.address().text());
+                    generator.writeStringField(
+                            "configuredNodeId", tag.address().text(maximumBytes));
                 if (settings.includes(OutputSettings.Field.namespaceUri))
                     generator.writeStringField("namespaceUri", tag.address().namespaceUri());
             }
@@ -72,7 +73,22 @@ final class NotificationJson {
                 tag.metadata().writeUnits(generator);
             generator.writeEndObject();
         }
-        return output.bytes.toByteArray();
+        return output.bytes.takeBytes();
+    }
+
+    static boolean tooLittleSpaceForScalar(DataValue value, int limit) {
+        // Even {"tag":"","value":0} needs 20 bytes. Complex values can still fail to encode.
+        if (limit >= 20 || value == null) return false;
+        Variant variant = value.getValue();
+        Object raw = variant == null ? null : variant.getValue();
+        return raw == null
+                || raw instanceof Boolean
+                || raw instanceof Byte
+                || raw instanceof Short
+                || raw instanceof Integer
+                || raw instanceof Long
+                || raw instanceof Float
+                || raw instanceof Double;
     }
 
     private static String statusText(long value) {
@@ -123,9 +139,10 @@ final class NotificationJson {
                 for (byte n : (byte[]) value) generator.writeNumber(n);
             } else if (value instanceof boolean[]) {
                 for (boolean n : (boolean[]) value) generator.writeBoolean(n);
+            } else if (value instanceof char[]) {
+                for (char c : (char[]) value) writeValue(generator, c, depth + 1);
             } else {
-                for (int i = 0; i < Array.getLength(value); i++)
-                    writeValue(generator, Array.get(value, i), depth + 1);
+                for (Object element : (Object[]) value) writeValue(generator, element, depth + 1);
             }
             generator.writeEndArray();
         } else if (value instanceof ExtensionObject) {
@@ -152,7 +169,7 @@ final class NotificationJson {
             generator.writeString(
                     nodeIdText(
                             (NodeId) value, ((LimitedOutput) generator.getOutputTarget()).limit));
-        } else writeScalar(generator, normalize(value));
+        } else writeScalar(generator, value);
     }
 
     private static void writeScalar(JsonGenerator generator, Object value) throws IOException {
@@ -162,17 +179,34 @@ final class NotificationJson {
         else if (value instanceof Boolean) generator.writeBoolean((Boolean) value);
         else if (value instanceof Integer || value instanceof Short || value instanceof Byte)
             generator.writeNumber(((Number) value).intValue());
-        else if (value instanceof Long) generator.writeNumber((Long) value); // normalized UInt32
-        else if (value instanceof Double) generator.writeNumber((Double) value);
-        else if (value instanceof Float) generator.writeNumber((Float) value);
-        else if (value instanceof Map) {
+        else if (value instanceof Long || value instanceof ULong)
+            generator.writeString(value.toString()); // JSON readers may round 64-bit integers.
+        else if (value instanceof UInteger || value instanceof UShort || value instanceof UByte)
+            generator.writeNumber(((Number) value).longValue());
+        else if (value instanceof Double) {
+            double n = (Double) value;
+            if (Double.isFinite(n)) generator.writeNumber(n);
+            else generator.writeString(Double.toString(n));
+        } else if (value instanceof Float) {
+            float n = (Float) value;
+            if (Float.isFinite(n)) generator.writeNumber(n);
+            else generator.writeString(Float.toString(n));
+        } else if (value instanceof DateTime) generator.writeString(timestamp((DateTime) value));
+        else if (value instanceof LocalizedText) {
+            LocalizedText text = (LocalizedText) value;
             generator.writeStartObject();
-            for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
-                generator.writeFieldName((String) entry.getKey());
-                writeScalar(generator, entry.getValue());
-            }
+            generator.writeStringField("text", text.getText());
+            generator.writeStringField("locale", text.getLocale());
             generator.writeEndObject();
-        } else throw new IOException("Unsupported normalized OPC UA value");
+        } else {
+            // Unknown implementations can allocate arbitrarily in toString(). Do not invoke them.
+            boolean boundedDisplay = value instanceof UUID || value instanceof StatusCode;
+            generator.writeStartObject();
+            generator.writeStringField("encoding", boundedDisplay ? "display" : "unsupported");
+            generator.writeStringField("type", value.getClass().getName());
+            if (boundedDisplay) generator.writeStringField("text", value.toString());
+            generator.writeEndObject();
+        }
     }
 
     private static void writeTimestamp(
@@ -202,10 +236,22 @@ final class NotificationJson {
         RecordTooLargeException() {
             super("Encoded OPC UA notification exceeds Maximum Record Bytes");
         }
+
+        @Override
+        public Throwable fillInStackTrace() {
+            return this;
+        }
+    }
+
+    private static final class RecordBytes extends ByteArrayOutputStream {
+        byte[] takeBytes() {
+            // The generator has closed. Only an exactly filled backing array can enter the queue.
+            return count == buf.length ? buf : toByteArray();
+        }
     }
 
     private static final class LimitedOutput extends OutputStream {
-        private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        private final RecordBytes bytes = new RecordBytes();
         private final int limit;
 
         LimitedOutput(int limit) {
@@ -234,50 +280,5 @@ final class NotificationJson {
                         Math.floorDiv(ticks, 10000000L) - 11644473600L,
                         Math.floorMod(ticks, 10000000L) * 100L)
                 .toString();
-    }
-
-    static Object normalize(Object value) {
-        if (value == null) return null;
-        if (value instanceof ULong)
-            return value.toString(); // exact beyond JSON/JavaScript integer precision
-        if (value instanceof UInteger || value instanceof UShort || value instanceof UByte)
-            return ((Number) value).longValue();
-        if (value instanceof Long) return value.toString();
-        if (value instanceof Double && !Double.isFinite((Double) value)) return value.toString();
-        if (value instanceof Float && !Float.isFinite((Float) value)) return value.toString();
-        if (value instanceof String
-                || value instanceof Boolean
-                || value instanceof Byte
-                || value instanceof Short
-                || value instanceof Integer
-                || value instanceof Float
-                || value instanceof Double) return value;
-        if (value instanceof ByteString) {
-            ByteString bytes = (ByteString) value;
-            return bytes.isNull() ? null : Base64.getEncoder().encodeToString(bytes.bytes());
-        }
-        if (value instanceof DateTime) return timestamp((DateTime) value);
-        if (value instanceof NodeId) return ((NodeId) value).toParseableString();
-        if (value instanceof LocalizedText) {
-            LocalizedText text = (LocalizedText) value;
-            Map<String, Object> result = new LinkedHashMap<>();
-            result.put("text", text.getText());
-            result.put("locale", text.getLocale());
-            return result;
-        }
-        if (value instanceof Variant) return normalize(((Variant) value).getValue());
-        if (value.getClass().isArray()) {
-            List<Object> values = new ArrayList<>();
-            for (int i = 0; i < Array.getLength(value); i++)
-                values.add(normalize(Array.get(value, i)));
-            return values;
-        }
-        // Unknown implementations can allocate arbitrarily in toString(). Do not invoke them.
-        Map<String, Object> fallback = new LinkedHashMap<>();
-        boolean boundedDisplay = value instanceof UUID || value instanceof StatusCode;
-        fallback.put("encoding", boundedDisplay ? "display" : "unsupported");
-        fallback.put("type", value.getClass().getName());
-        if (boundedDisplay) fallback.put("text", value.toString());
-        return fallback;
     }
 }
