@@ -89,14 +89,33 @@ class Open62541RecoveryTest {
         runner.run(1, false, true);
         awaitValue(0);
         runner.clearTransferState();
+        // The first value can arrive before Milo reports that the session is active.
+        awaitState("SUBSCRIBED");
         Files.createFile(dir.resolve("pause.flag"));
         try {
-            Thread.sleep(18000);
+            awaitState("RECONNECTING", "RETRYING");
+            // The fixture acknowledges the local write while it cannot answer OPC UA requests.
+            server.write(73, 0);
             runner.run(1, false, false);
+            runner.assertTransferCount(ConsumeOPCUA.SUCCESS, 0);
         } finally {
             Files.deleteIfExists(dir.resolve("pause.flag"));
         }
-        server.write(73, 0);
         awaitValue(73);
+        runner.clearTransferState();
+        server.write(99, 0);
+        awaitValue(99);
+    }
+
+    private void awaitState(String... expectedStates) throws InterruptedException {
+        List<String> expected = Arrays.asList(expectedStates);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        Object state = null;
+        while (System.nanoTime() < deadline) {
+            state = processor.diagnosticSnapshot(runner.getProcessContext()).get("state");
+            if (expected.contains(state)) return;
+            Thread.sleep(100);
+        }
+        fail("Expected one of " + expected + " but the last observed state was " + state);
     }
 }

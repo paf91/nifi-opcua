@@ -20,6 +20,7 @@ final class ConnectionDiagnostics {
     private String trustStatus = "Trust setup was not reached.";
     private String issuerDirectory;
     private boolean pkiConfigured;
+    private boolean noDirectoryAnchorsLoaded;
     private String advertisedFingerprint;
 
     ConnectionDiagnostics() {
@@ -56,12 +57,17 @@ final class ConnectionDiagnostics {
         metadata.put("serverCertificateValidation", validation.value());
     }
 
+    boolean isVerification() {
+        return verification;
+    }
+
     void trustSource(String source) {
         if (verification && source != null) trustSource = source;
     }
 
     void trustRequired(ServerCertificateValidation mode, boolean required) {
         if (!verification) return;
+        noDirectoryAnchorsLoaded = false;
         if (mode == ServerCertificateValidation.NONE) {
             trustStatus = "Server Certificate Validation is None. The trust source was skipped.";
         } else if (!required) {
@@ -79,9 +85,10 @@ final class ConnectionDiagnostics {
         boolean directoryTrust = settings.serverTrustStore() == null;
         trustSource = directoryTrust ? "PKI Directory" : settings.serverTrustStore().type();
         try {
+            int trusted = manager.getTrustedCertificates().size();
             trustStatus =
                     "Milo opened the trust source (trusted certificates = "
-                            + manager.getTrustedCertificates().size()
+                            + trusted
                             + ", issuer certificates = "
                             + manager.getIssuerCertificates().size()
                             + ", trusted CRLs = "
@@ -89,7 +96,9 @@ final class ConnectionDiagnostics {
                             + ", issuer CRLs = "
                             + manager.getIssuerCrls().size()
                             + ").";
+            noDirectoryAnchorsLoaded = directoryTrust && pkiConfigured && trusted == 0;
         } catch (RuntimeException unavailable) {
+            noDirectoryAnchorsLoaded = false;
             trustStatus =
                     "The trust source opened. Its certificate and CRL counts are unavailable.";
         }
@@ -101,6 +110,10 @@ final class ConnectionDiagnostics {
     String trustExplanation(Throwable failure) {
         if (!verification) return "";
         String summary = "Server Trust Source = " + trustSource + ". " + trustStatus + " ";
+        if (failure != null && noDirectoryAnchorsLoaded)
+            summary +=
+                    "Place only approved trust anchors in trusted/certs/, one certificate per"
+                            + " file. ";
         if (advertisedFingerprint != null)
             summary += "Advertised server leaf SHA-256 = " + advertisedFingerprint + ". ";
         for (int depth = 0; failure != null && depth < 16; depth++, failure = failure.getCause()) {

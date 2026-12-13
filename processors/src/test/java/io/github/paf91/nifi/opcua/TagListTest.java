@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import org.apache.nifi.util.TestRunner;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.*;
 
@@ -73,6 +75,61 @@ class TagListTest {
     }
 
     @Test
+    void bulkAndIndividualOptionsAgreeButOnlyBulkAcceptsAnAlias() {
+        String options =
+                "\"nodeId\":\"ns=2;s=Pump \",\"samplingIntervalMs\":86400000,"
+                        + "\"queueSize\":1000000,\"discardOldest\":false,"
+                        + "\"deadbandType\":\"Percent\",\"deadbandValue\":100";
+        String aliased = "{\"alias\":\" Pump \"," + options + "}";
+        TagDefinition bulk = parse("[" + aliased + "]").get(0);
+        TagDefinition individual = TagDefinition.parse("Pump", "{" + options + "}", 1000, 100);
+        for (TagDefinition tag : Arrays.asList(bulk, individual)) {
+            assertEquals("Pump", tag.alias());
+            assertEquals("Pump ", tag.nodeId().getIdentifier());
+            assertEquals(86400000, tag.samplingIntervalMs());
+            assertEquals(1000000, tag.queueSize());
+            assertFalse(tag.discardOldest());
+            assertEquals(2, tag.filter().getDeadbandType().intValue());
+            assertEquals(100, tag.filter().getDeadbandValue());
+        }
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> TagDefinition.parse("Pump", aliased, 1000, 100));
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "\"unknown\":true",
+                "\"samplingIntervalMs\":\"1\"",
+                "\"samplingIntervalMs\":86400000.5",
+                "\"samplingIntervalMs\":1e999",
+                "\"queueSize\":1.0",
+                "\"queueSize\":1000001",
+                "\"queueSize\":4294967297",
+                "\"discardOldest\":1",
+                "\"deadbandType\":\"Absolute\",\"deadbandValue\":1e999"
+            })
+    void rejectsInvalidOptionsInBothForms(String option) {
+        String object = "{\"nodeId\":\"i=2258\"," + option + "}";
+        assertThrows(IllegalArgumentException.class, () -> parse("[" + object + "]"));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> TagDefinition.parse("tag", object, 1000, 100));
+    }
+
+    @Test
+    void individualJsonRejectsDuplicateKeysAndTrailingTokens() {
+        for (String invalid :
+                Arrays.asList(
+                        "{\"nodeId\":\"i=2258\",\"nodeId\":\"i=2259\"}",
+                        "{\"nodeId\":\"i=2258\"} {}"))
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> TagDefinition.parse("tag", invalid, 1000, 100));
+    }
+
+    @Test
     void bothJsonFormsPreserveTrailingSpacesInStringIdentifiers() {
         String padded = "ns=2;s=Pump A ";
         String unpadded = "ns=2;s=Pump A";
@@ -135,13 +192,37 @@ class TagListTest {
     }
 
     @Test
+    void acceptsLegacyPaddingOutsideJsonArrays() {
+        assertEquals("i=2258", parse("\f[\"i=2258\"]").get(0).alias());
+        assertEquals("i=2258", parse("[\"i=2258\"]\f").get(0).alias());
+    }
+
+    @Test
+    void reportsOnlyTheJsonLocationIncludingPaddingAndBlankLines() {
+        assertAll(
+                () -> assertInvalidJsonAt("\r\n\uFEFF [\r\"s=private-value\",\r\n  @]", 4, 3),
+                () -> assertInvalidJsonAt("\n  [\n  @]\f", 3, 3),
+                () -> assertInvalidJsonAt("\r\n\n  [@]\f", 3, 4),
+                () -> assertInvalidJsonAt("\r\uFEFF\n[@]", 3, 2));
+    }
+
+    private void assertInvalidJsonAt(String input, int line, int column) {
+        IllegalArgumentException error =
+                assertThrows(IllegalArgumentException.class, () -> parse(input));
+        assertEquals(
+                "Tags: invalid JSON array at line " + line + ", column " + column,
+                error.getMessage());
+        assertNull(error.getCause());
+    }
+
+    @Test
     void reportsLineOrEntryAndRejectsMalformedOrEmptyLists() {
         assertTrue(
                 assertThrows(
                                 IllegalArgumentException.class,
-                                () -> parse("ns=0;i=2258\n# comment\ninvalid"))
+                                () -> parse("\r\uFEFF\nns=0;i=2258\r\n# comment\rinvalid"))
                         .getMessage()
-                        .startsWith("Tags line 3:"));
+                        .startsWith("Tags line 5:"));
         assertTrue(
                 assertThrows(
                                 IllegalArgumentException.class,
@@ -159,6 +240,7 @@ class TagListTest {
                         "[null]",
                         "[42]",
                         "[{}]",
+                        "[{\"alias\":\" \",\"nodeId\":\"i=2258\"}]",
                         "[{\"alias\":false,\"nodeId\":\"i=2258\"}]",
                         "[\"i=2258\"] trailing",
                         "[{\"nodeId\":\"i=2258\",\"nodeId\":\"i=2259\"}]")) {

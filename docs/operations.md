@@ -10,6 +10,8 @@ Stop cancels startup and closes owned transports and PKI-directory watchers. Lat
 
 During initial setup, Request Timeout bounds individual OPC operations, including session acquisition for NiFi 2 operation-limit reads and monitored-item creation. Optional tag metadata requests share one timeout budget. A large tag list can take longer than one Request Timeout to start. NiFi/JVM restart loses the memory queue.
 
+During initial setup on NiFi 1, the processor reads the optional `MaxMonitoredItemsPerCall` limit. For a `Bad_ServiceUnsupported` or `Bad_UserAccessDenied` service fault, setup can continue only if the fault's nonzero request handle matches that Read. The processor then starts with up to 100 items per create request. Session failures, unmatched faults and other service faults stop setup. Creating monitored items still requires permission.
+
 When a multi-item create call fails with `Bad_TooManyOperations` or `Bad_RequestTooLarge` during initial setup, both profiles halve the number of items in that request. They retain previously accepted items. NiFi 2 requires a matching service-rejection reply or a local `Bad_RequestTooLarge` serialization failure before any request bytes are written. It does not retry a disconnect or another unknown server outcome. On both profiles, a one-item rejection, timeout or `Bad_ResponseTooLarge` does not qualify. A later connection attempt follows Reconnect Delay. Milo manages recovery of established sessions separately.
 
 After a reconnect, Milo can reactivate the session or transfer the subscription to a different session. Numeric tags without cached metadata can receive queued notifications after a successful transfer. For namespace-URI tags or selected cached metadata, the processor requests a new connection during initialization of the replacement session, before admitting its notifications. Values already in the local buffer keep their original tag and metadata. Failed transfer, bad status and watchdog events request recovery. The server can repeat current values when a subscription is recreated.
@@ -27,22 +29,22 @@ The processor reads store files without changing them. In JKS/PKCS12 server-trus
 
 ## Monitoring
 
-Monitor NiFi bulletins/logs and these counters:
+Monitor NiFi bulletins, logs and counters. Backpressure can delay reporting until the processor runs again.
 
-- `OPC UA notifications dropped`: local overflow or JSON encoding failure.
-- `OPC UA server data loss events`: reported notification/republish gaps.
+- On a trigger, the processor groups any unreported local drops into one error with the total and [counts by cause](troubleshooting.md#local-notification-drops). It adds this total to `OPC UA notifications dropped` regardless of **Diagnostics Interval (seconds)**. Stop logs only unreported drops as `before stop` without adding them to this NiFi counter.
+- `OPC UA server data loss events` counts gaps reported by the OPC UA client. If the count rises, check the client session and the server's ability to replay notifications. See [connection diagnostics](diagnostics.md).
 
-Counters and error messages are emitted when the processor is triggered; backpressure can delay their visibility. On Stop, pending local drops are logged. Inspect each record's `quality` and `statusCode` as well: service-level success is not proof of good sensor quality.
+Use each record's `quality` and `statusCode` to assess sensor quality after the connection succeeds.
 
 Watch outbound queue size, source and receipt timestamps, process heap/native memory, certificate expiry and OPC server session limits. Source clocks and NiFi clocks must be synchronized before using timestamp differences as latency measurements.
 
-Use **Verify** for connection diagnostics and enable **Diagnostics Interval (seconds)** for periodic reports on the `diagnostics` relationship. Reports distinguish keep-alives from data changes and include buffer usage, drop counts, certificate expiry and negotiated settings. See [the report reference](diagnostics.md).
+Use **Verify** for connection diagnostics and enable **Diagnostics Interval (seconds)** for periodic reports on the `diagnostics` relationship. Reports distinguish keep-alives from data changes and include buffer usage, certificate expiry and negotiated settings. Watch `buffer.oldestQueuedAgeMs` for a growing delivery backlog, including records pending commit. A rise in `serverQueueOverflowNotifications` means the server flagged monitored-item queue overflow. The count measures flagged notifications, and the number of lost values is unknown. [Health report fields](diagnostics.md)
 
 ## Capacity planning
 
 Let R be the incoming notification rate, D the blocked duration and B the typical encoded record size. A rough buffer requirement is `R × D` records, consuming at least `R × D × B` bytes plus Java objects, queued batch references, Milo and transport overhead. This is a sizing estimate, not a throughput claim.
 
-Local capacity is bounded by both record count and serialized bytes, including pending commits. Full buffers reject before encoding; the remaining byte capacity also bounds temporary encoding output. A separate record-size limit bounds individual JSON records, and the success FlowFile limit bounds each batch. ExtensionObject bodies and modern matrices stream through these checks without full display-string or nested-array expansion. These are not whole-process memory limits: decoded server values, Milo buffers and temporary Java allocations still consume memory. Server-side item queues and the local buffer solve different problems. Increasing either does not provide historical recovery or durable storage. Measure with representative values, tag counts, change rates and outages before choosing limits.
+Local capacity is bounded by both record count and serialized bytes, including pending commits. Full buffers reject before encoding; the remaining byte capacity also bounds temporary encoding output. A separate record-size limit bounds individual JSON records. The FlowFile byte limit applies to framed measurement output, including the combined size of runs that share a commit. ExtensionObject bodies and modern matrices stream through these checks without full display-string or nested-array expansion. These are not whole-process memory limits: decoded server values, Milo buffers and temporary Java allocations still consume memory. Server-side item queues and the local buffer solve different problems. Increasing either does not provide historical recovery or durable storage. Measure with representative values, tag counts, change rates and outages before choosing limits.
 
 Cancellation and transport cleanup do not wait for value encoding or content-repository writes. NiFi still waits for an active `onTrigger` invocation to finish before declaring the processor stopped, so a stalled repository can leave it stopping even after its OPC UA connection has closed. Request Timeout bounds OPC operations, not NiFi storage operations or total shutdown time.
 

@@ -147,13 +147,13 @@ class ProcessorTest {
                                                 new StatusCode(0x80000000L),
                                                 DateTime.now(),
                                                 DateTime.now())));
-        assertEquals("18446744073709551615", json.get("value").asText());
+        assertEquals("18446744073709551615", json.get("value").textValue());
         assertEquals("Bad", json.get("quality").asText());
         assertTrue(json.get("sourceTimestamp").asText().endsWith("Z"));
         assertTrue(json.get("receivedTimestamp").asText().endsWith("Z"));
         assertFalse(json.has("schemaVersion"));
         assertFalse(json.has("endpoint"));
         assertFalse(json.has("serverTimestamp"));
-        assertEquals(Arrays.asList(1, 2), NotificationJson.normalize(new int[] {1, 2}));
+        EncodingCompatibilityTest.assertArrayJson(new int[] {1, 2}, "[1,2]");
     }
 }

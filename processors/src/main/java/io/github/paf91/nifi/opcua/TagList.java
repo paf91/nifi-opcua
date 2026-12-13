@@ -1,34 +1,35 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 package io.github.paf91.nifi.opcua;
 
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.core.JsonLocation;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.util.*;
+import java.util.regex.Pattern;
 
 /** Shared parser for configuration validation and subscription creation. */
 final class TagList {
-    private static final ObjectMapper JSON =
-            new ObjectMapper()
-                    .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
-                    .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    private static final Pattern LINE_BREAK = Pattern.compile("\\r\\n|\\n|\\r");
+    private static final Pattern NODE_ID = Pattern.compile("^(?:ns=[0-9]+;)?[isgb]=.*");
 
     static List<TagDefinition> parse(
             String text, Map<String, String> individual, double sampling, int queue) {
         List<TagDefinition> tags = new ArrayList<>();
         Map<String, String> aliases = new HashMap<>();
         Map<TagAddress, String> nodes = new HashMap<>();
-        String input = text == null ? "" : text.trim();
-        if (input.startsWith("\uFEFF")) input = input.substring(1).trim();
-        if (input.startsWith("[") || input.startsWith("{")) {
+        String input = text == null ? "" : text;
+        int start = firstNonSpace(input, 0);
+        int bom = input.startsWith("\uFEFF", start) ? start : -1;
+        if (bom >= 0) start = firstNonSpace(input, bom + 1);
+        boolean json = input.startsWith("[", start) || input.startsWith("{", start);
+        if (json || bom >= 0) input = normalizePadding(input, start, bom);
+        if (json) {
             JsonNode array;
             try {
-                array = JSON.readTree(input);
-            } catch (java.io.IOException e) {
-                throw new IllegalArgumentException("Tags: invalid JSON array");
+                array = TagDefinition.readJson(input);
+            } catch (JsonProcessingException e) {
+                throw invalidJson(e.getLocation());
             }
             if (!array.isArray())
                 throw new IllegalArgumentException(
@@ -41,18 +42,15 @@ final class TagList {
                     if (entry.isTextual()) {
                         tag = TagDefinition.parseJsonString(entry.textValue(), sampling, queue);
                     } else if (entry.isObject()) {
-                        ObjectNode options = ((ObjectNode) entry).deepCopy();
-                        JsonNode name = options.remove("alias");
+                        JsonNode name = entry.get("alias");
                         if (name != null
                                 && (!name.isTextual() || name.textValue().trim().isEmpty()))
                             throw new IllegalArgumentException("alias must be a nonempty string");
-                        if (!options.hasNonNull("nodeId") || !options.get("nodeId").isTextual())
-                            throw new IllegalArgumentException("nodeId must be a string");
                         String alias =
                                 name == null
-                                        ? options.get("nodeId").textValue()
+                                        ? entry.path("nodeId").textValue()
                                         : name.textValue().trim();
-                        tag = TagDefinition.parse(alias, options.toString(), sampling, queue);
+                        tag = TagDefinition.parseOptions(alias, entry, sampling, queue, true);
                     } else
                         throw new IllegalArgumentException(
                                 "Expected a NodeId string or tag object");
@@ -62,7 +60,7 @@ final class TagList {
                 }
             }
         } else {
-            String[] lines = input.split("\\r\\n|\\n|\\r", -1);
+            String[] lines = LINE_BREAK.split(input, -1);
             for (int i = 0; i < lines.length; i++) {
                 String line = lines[i].trim();
                 if (line.isEmpty() || line.startsWith("#")) continue;
@@ -71,12 +69,12 @@ final class TagList {
                     String alias = line, value = line;
                     // A NodeId may itself contain pipes, commas, semicolons or equals signs.
                     // Recognize a complete NodeId prefix before considering the alias separator.
-                    if (!line.startsWith("nsu=") && !line.matches("^(?:ns=[0-9]+;)?[isgb]=.*")) {
-                        int separator = line.indexOf('|');
-                        if (separator >= 0) {
-                            alias = line.substring(0, separator).trim();
-                            value = line.substring(separator + 1).trim();
-                        }
+                    int separator = line.indexOf('|');
+                    if (separator >= 0
+                            && !line.startsWith("nsu=")
+                            && !NODE_ID.matcher(line).matches()) {
+                        alias = line.substring(0, separator).trim();
+                        value = line.substring(separator + 1).trim();
                     }
                     add(
                             tags,
@@ -106,6 +104,40 @@ final class TagList {
             throw new IllegalArgumentException(
                     "Enter at least one NodeId in Tags or add an individual tag property");
         return tags;
+    }
+
+    private static int firstNonSpace(String text, int start) {
+        while (start < text.length() && text.charAt(start) <= ' ') start++;
+        return start;
+    }
+
+    private static String normalizePadding(String input, int start, int bom) {
+        int end = input.length();
+        while (end > start && input.charAt(end - 1) <= ' ') end--;
+        StringBuilder padded = replacePadding(input, 0, start, null);
+        padded = replacePadding(input, end, input.length(), padded);
+        if (padded == null) return input;
+        // Removing the BOM between CR and LF would merge two line breaks.
+        if (bom >= 0 && !input.startsWith("\r\uFEFF\n", bom - 1)) padded.deleteCharAt(bom);
+        return padded.toString();
+    }
+
+    private static StringBuilder replacePadding(
+            String input, int from, int to, StringBuilder padded) {
+        // Preserve the positions of characters formerly accepted by String.trim().
+        for (int i = from; i < to; i++) {
+            if (" \t\r\n".indexOf(input.charAt(i)) >= 0) continue;
+            if (padded == null) padded = new StringBuilder(input);
+            padded.setCharAt(i, ' ');
+        }
+        return padded;
+    }
+
+    private static IllegalArgumentException invalidJson(JsonLocation location) {
+        String message = "Tags: invalid JSON array";
+        if (location != null && location.getLineNr() > 0 && location.getColumnNr() > 0)
+            message += " at line " + location.getLineNr() + ", column " + location.getColumnNr();
+        return new IllegalArgumentException(message);
     }
 
     private static void add(

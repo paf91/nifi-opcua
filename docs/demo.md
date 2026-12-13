@@ -2,7 +2,7 @@
 
 The demo runs NiFi 1.23.2 on Java 8 and a Milo OPC UA server using generated certificates, Basic256Sha256 / SignAndEncrypt, and test username/password authentication. It exposes a toggling Boolean at `ns=2;s=Demo.Boolean` plus standard server time.
 
-Use a fresh working copy with its own `.env` and `demo/runtime/security` directory. The commands below use the separate Compose project `nifi-opcua-consume-preview`, with no retained NiFi volumes. Do not rebuild or restart an existing persisted preview with the renamed NAR before completing the [processor migration](namespace-migration.md).
+Use a fresh working copy with its own `.env` and `demo/runtime/security` directory. The commands below use the separate Compose project `nifi-opcua-consume-preview` and assume fresh NiFi volumes for that project. To keep an existing preview flow, follow the bundle upgrade for `ConsumeOPCUA` or the processor migration for `SubscribeOpcUa`. [Upgrade ConsumeOPCUA](installation.md#upgrade-consumeopcua) · [Migrate SubscribeOpcUa](namespace-migration.md)
 
 Requirements: Docker Engine with Compose v2, Maven 3.9.11, JDK 8, Python 3.9+, and enough memory for NiFi (configured heap: 512 MiB–1 GiB, plus native/container overhead). Port `18080` and the selected Docker subnet must be free. The seeder uses that fixed port. Use another Docker host if a retained preview occupies it. Run commands from the fresh working copy's repository root.
 
@@ -15,7 +15,7 @@ python3 scripts/init-demo.py
 docker compose -p nifi-opcua-consume-preview up -d --build
 ```
 
-The development NAR is `nar/target/nifi-opcua-1.23.2-1.0.5-SNAPSHOT.nar`. The initializer creates `.env` only if absent and preserves the existing sensitive-properties key. Do not regenerate that key while reusing this preview's NiFi volumes. The demo server runs as UID/GID 1000. Ensure this working copy's `demo/runtime/security` is writable by that account, and do not share it with the retained preview. Configure ownership for your Docker host rather than making keys world-readable.
+The demo image uses `nar/target/nifi-opcua-1.23.2-1.0.7.nar`. The initializer creates `.env` only if absent and preserves the existing sensitive-properties key. Do not regenerate that key while reusing this preview's NiFi volumes. The demo server runs as UID/GID 1000. Ensure this working copy's `demo/runtime/security` is writable by that account, and do not share it with the retained preview. Configure ownership for your Docker host rather than making keys world-readable.
 
 Wait until **http://localhost:18080/nifi/** responds, then:
 
@@ -23,7 +23,7 @@ Wait until **http://localhost:18080/nifi/** responds, then:
 python3 scripts/seed-preview.py
 ```
 
-This creates a demo process group once, using `ConsumeOPCUA` for the source. Re-running the seeder does not overwrite an existing flow. That guard does not make an old persisted `SubscribeOpcUa` flow compatible with the new NAR or migrate it. The returned URL opens the created group.
+This creates a demo process group once, using `ConsumeOPCUA` for the source. If the group already exists, the seeder reports its ID and exits. The returned URL opens a newly created group.
 
 ## Inspect values
 

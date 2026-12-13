@@ -164,21 +164,26 @@ final class OpcConnection implements AutoCloseable {
                 diagnostics.namespaceUnavailable();
             }
             List<TagDefinition> resolvedTags = TagResolver.resolve(settings.tags(), namespaces);
+            final BiConsumer<TagDefinition, DataValue> notifications;
             if (settings.output().metadata()) {
                 final OpcUaClient metadataClient = client;
-                resolvedTags =
+                TagMetadataReader metadata =
                         new TagMetadataReader(
-                                        attempt,
-                                        settings.requestTimeout(),
-                                        requests ->
-                                                metadataClient.readAsync(
-                                                        0.0, TimestampsToReturn.Neither, requests),
-                                        metadataClient::translateBrowsePathsAsync,
-                                        metadataClient.getNamespaceTable(),
-                                        extension ->
-                                                extension.decode(
-                                                        metadataClient.getStaticEncodingContext()))
-                                .load(resolvedTags, settings.output(), diagnostics);
+                                attempt,
+                                settings.requestTimeout(),
+                                requests ->
+                                        metadataClient.readAsync(
+                                                0.0, TimestampsToReturn.Neither, requests),
+                                metadataClient::translateBrowsePathsAsync,
+                                metadataClient.getNamespaceTable(),
+                                extension ->
+                                        extension.decode(
+                                                metadataClient.getStaticEncodingContext()));
+                resolvedTags = metadata.load(resolvedTags, settings.output(), diagnostics);
+                notifications =
+                        metadata.refreshUnitsOnChange(consumer, settings.output(), diagnostics);
+            } else {
+                notifications = consumer;
             }
             diagnostics.stage("Creating subscription and monitored items");
             subscription = new OpcUaSubscription(client, settings.publishingInterval());
@@ -222,7 +227,7 @@ final class OpcConnection implements AutoCloseable {
                             ifActive(() -> diagnostics.notification(value));
                             // The consumer fences final queue admission; encoding must not hold
                             // the monitor used to cancel a connection.
-                            if (active && !attempt.isCancelled()) consumer.accept(tag, value);
+                            if (active && !attempt.isCancelled()) notifications.accept(tag, value);
                         });
                 subscription.addMonitoredItem(item);
             }

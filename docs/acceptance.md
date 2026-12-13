@@ -8,7 +8,9 @@ Each container has a two-CPU limit. Memory limits are 3 GiB per NiFi node, 1 GiB
 
 ## Prepare
 
-Build a release using [the release script](development.md#automated-local-release). Build the demo server with Java 8:
+Run Python without `-O` or `-OO` and unset `PYTHONOPTIMIZE`. Optimization removes the assertions that check the results, so the harness exits before creating any containers if optimization is enabled.
+
+Build version 1.0.7 using [the release script](development.md#automated-local-release). Build the demo server with Java 8:
 
 ```sh
 mvn -B -ntp -f demo/pom.xml clean package
@@ -23,11 +25,11 @@ Use the NARs from one release directory. Each output directory must be new:
 
 ```sh
 python3 scripts/acceptance.py --profile nifi1 \
-  --nar dist/release-1.0.5-SNAPSHOT/nifi1/nifi-opcua-1.23.2-1.0.5-SNAPSHOT.nar \
+  --nar dist/release-1.0.7/nifi1/nifi-opcua-1.23.2-1.0.7.nar \
   --output dist/acceptance/legacy --subnet 172.30.248.0/24 --tags 1000 --seconds 1800
 
 python3 scripts/acceptance.py --profile nifi2 \
-  --nar dist/release-1.0.5-SNAPSHOT/nifi2/nifi-opcua-2.12.0-1.0.5-SNAPSHOT.nar \
+  --nar dist/release-1.0.7/nifi2/nifi-opcua-2.12.0-1.0.7.nar \
   --output dist/acceptance/modern --subnet 172.30.249.0/24 --tags 1000 --seconds 1800
 ```
 

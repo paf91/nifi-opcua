@@ -177,7 +177,7 @@ With overrides:
 
 `samplingIntervalMs` is requested sampling on the server (0 requests its fastest supported rate). `queueSize` and `discardOldest` apply to that server-side monitored item's queue, not NiFi's local buffer. Unsupported options and malformed values fail configuration validation. The server may revise requested intervals/queue sizes. The connection attempt fails if any configured monitored item cannot be created. NiFi scheduling remains active and retries according to Reconnect Delay.
 
-Processor-wide defaults are publishing interval **1000 ms**, sampling **1000 ms**, monitored item queue **100**, local notification capacity **10000**, batch size **500**, request timeout **10000 ms**, and reconnect delay **5000 ms**. The count and byte limits both apply. The default buffer byte capacity is 64 MiB, maximum record size is 1 MiB, and maximum success FlowFile size is 4 MiB (including JSON punctuation). Diagnostics reports are disabled by default.
+Processor-wide defaults are publishing interval **1000 ms**, sampling **1000 ms**, monitored item queue **100**, local notification capacity **10000**, batch size **500**, request timeout **10000 ms**, and reconnect delay **5000 ms**. The count and byte limits both apply. The default buffer byte capacity is 64 MiB, maximum record size is 1 MiB, and maximum measurement FlowFile size is 4 MiB (including framing). Diagnostics reports are disabled by default.
 
 
 NodeIds are case-sensitive. Plaintext entries trim surrounding whitespace. In a JSON array, both `"ns=2;s=Pump A "` and `{"nodeId":"ns=2;s=Pump A "}` address the string identifier ending in a space. A bare JSON address accepts leading padding and trims trailing padding on numeric, GUID and opaque NodeIds. When upgrading, remove an accidental trailing space after `Pump A` if the server identifier ends at the letter `A`. Namespace indexes belong to the target server and can change after reconfiguration. Obtain the complete NodeId from that server's address-space browser. This processor resolves explicit namespace URIs; it does not discover measurement tags automatically. Optional engineering-unit metadata uses an explicit property browse path.
@@ -222,7 +222,7 @@ NodeIds are case-sensitive. Plaintext entries trim surrounding whitespace. In a 
 | Timestamp Format | Yes | ISO-8601 (default) or Epoch Milliseconds |
 | Route by Quality | Yes | false; true exposes bad and uncertain relationships |
 | Stop Drain Timeout (ms) | Yes | 5000; 0–30000; 0 disables stop-time draining |
-| Request Timeout (ms) | Yes | 10000; 1–300000 per operation; optional metadata shares one budget |
+| Request Timeout (ms) | Yes | 10000; 1–300000 per operation. Optional metadata shares one budget per setup or refresh. |
 | Reconnect Delay (ms) | Yes | 5000; 1–300000 |
 
 A per-tag sampling override may be 0 (fastest supported); the processor-wide default must be positive. Per-tag queue size is 1–1000000; `discardOldest` defaults to `true`. JSON arrays may mix strings and objects. Unknown JSON options, duplicate JSON keys, duplicate aliases and duplicate normalized NodeIds are rejected.
@@ -266,7 +266,7 @@ Configure a server-side filter for a tag with a numeric value using JSON:
 
 ## Byte limits and diagnostics
 
-`Maximum Record Bytes` must fit `Notification Buffer Bytes`, and must be at most `Maximum FlowFile Bytes` minus two array-bracket bytes. A batch also accounts for commas. Oversized values are rejected during JSON serialization and counted separately in diagnostics. Full count or byte capacity drops the newest notification. Stop/Start retains the old buffer's byte and record limits until it drains, so reducing limits cannot strand previously accepted records. These limits bound serialized records, not the full JVM, decoded Milo values, transport buffers or temporary encoding allocations.
+`Maximum Record Bytes` and `Notification Buffer Bytes` count UTF-8 JSON object bytes. `Maximum FlowFile Bytes` also counts the array brackets and commas or the NDJSON newlines. The maximum record size must fit the buffer and the maximum FlowFile size minus two bytes. Oversized values are rejected during JSON serialization and counted separately in diagnostics. Full count or byte capacity drops the newest notification. Stop/Start retains the old buffer's byte and record limits until it drains, so reducing limits cannot strand previously accepted records. These limits bound serialized records, not the full JVM, decoded Milo values, transport buffers or temporary encoding allocations.
 
 Use NiFi **Verify** to test discovery, trust/authentication, namespace resolution and creation of all configured monitored items. Verification briefly creates a real session and subscription, then closes them; it emits no measurement FlowFiles and does not drain or replace the running processor's buffer. It can consume an additional server session while the processor is running. See [diagnostics](diagnostics.md) for optional health reports and their interpretation.
 
@@ -278,8 +278,8 @@ A pending commit keeps its reservation until NiFi reports success or failure; a 
 
 ## ETL output options
 
-See [output](output.md) for field names, framing, timestamp precision and routing semantics. Output projection happens during encoding, so omitted metadata is not computed. Defaults retain the existing schema and delivery route. `dataType` and `engineeringUnits` are optional server metadata snapshots, read only during connection setup. They remain null when unavailable; they are not required to subscribe to values.
+Select `dataType` or `engineeringUnits` in **Output Fields** to read that metadata during connection setup. A SemanticsChanged notification can also trigger an asynchronous refresh of selected engineering units. Unavailable metadata appears as null. Defaults retain the existing measurement fields and delivery route. [Output fields and metadata refresh](output.md)
 
-For compact line-oriented ingestion, set Output Fields to `tag,value,statusCode,sourceTimestamp`, Output Format to `NDJSON`, and choose the timestamp representation your destination expects. A small positive Maximum Batch Delay can reduce the number of small FlowFiles. Configure NiFi's Run Schedule to match the desired latency; the batching deadline cannot schedule a paused processor.
+For compact line-oriented ingestion, set Output Fields to `tag,value,statusCode,sourceTimestamp` and Output Format to `NDJSON`. Include only the timestamp fields your destination uses. A small positive Maximum Batch Delay can reduce the number of small FlowFiles. Configure NiFi's Run Schedule to match the desired latency. Backpressure can delay a trigger beyond the batching deadline.
 
-Enabling Route by Quality exposes `bad` and `uncertain`; connect or explicitly terminate them. Default NiFi backpressure can pause scheduling when a connected route is full. Records retain their original output and routing after Stop/Start, so keep old route connections until their buffers drain.
+Enabling Route by Quality exposes `bad` and `uncertain`. Connect or explicitly terminate them. At zero Maximum Batch Delay, consecutive runs on available routes can share one scheduled commit. Default NiFi backpressure can pause scheduling when a connected route is full. Keep old route connections until retained records drain after Stop/Start. [Quality routing and batching](output.md#quality-routing-and-optional-batching)

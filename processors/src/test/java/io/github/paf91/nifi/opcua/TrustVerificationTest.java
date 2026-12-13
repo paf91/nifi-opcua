@@ -2,6 +2,7 @@
 package io.github.paf91.nifi.opcua;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 import org.apache.nifi.components.ConfigVerificationResult;
 import org.apache.nifi.util.TestRunner;
@@ -19,6 +20,7 @@ import java.security.cert.X509Certificate;
 import java.util.*;
 
 class TrustVerificationTest {
+    private static final String DIRECTORY_HINT = "trusted/certs/, one certificate per file";
     @TempDir Path dir;
     private final String issuer = TestServerTrust.issuerDirectory();
     private final ConnectionDiagnostics report = new ConnectionDiagnostics(value -> value, true);
@@ -62,21 +64,29 @@ class TrustVerificationTest {
                         diagnostics.endpoints(Collections.emptyList());
                         diagnostics.certificate(
                                 "serverCertificate", KeyStoreFixtures.OTHER.certificate);
-                        diagnostics.trustRequired(ServerCertificateValidation.FULL, true);
+                        diagnostics.trustRequired(settings.serverCertificateValidation(), true);
                         try (AutoCloseable manager = TrustDirectory.open(settings.pki())) {
                             diagnostics.trustLoaded(settings, (TrustListManager) manager, issuer);
                         }
+                        diagnostics.stage("Opening authenticated session");
                         throw new CertPathBuilderException("No trusted path");
                     }
                 };
         TestRunner runner = ProcessorTest.configured(processor);
         runner.setProperty(ConsumeOPCUA.PKI, dir.toString());
+        runner.setProperty(ConsumeOPCUA.SERVER_CERTIFICATE_VALIDATION, "Certificate");
         ConfigVerificationResult result =
                 processor.verify(runner.getProcessContext(), null, Collections.emptyMap()).get(0);
         assertEquals(ConfigVerificationResult.Outcome.FAILED, result.getOutcome());
         String text = result.getExplanation();
+        assertTrue(
+                text.startsWith(
+                        "Verification failed. Stage = Opening authenticated session."
+                                + " Server Certificate Validation = Certificate."),
+                text);
         assertTrue(text.contains("No trusted path"), text);
         assertTrue(text.contains("trusted certificates = 0"), text);
+        assertTrue(text.contains(DIRECTORY_HINT), text);
         assertTrue(
                 text.matches(
                         "(?s).*Advertised server leaf SHA-256 ="
@@ -101,6 +111,7 @@ class TrustVerificationTest {
         }
         String explanation = report.trustExplanation(new Exception(new CertPathBuilderException()));
         assertTrue(explanation.contains("PKI Directory"), explanation);
+        assertFalse(explanation.contains(DIRECTORY_HINT), explanation);
         assertTrue(
                 explanation.contains("trusted certificates = 1, issuer certificates = 1"),
                 explanation);
@@ -157,6 +168,7 @@ class TrustVerificationTest {
 
     @Test
     void distinguishesAnUnopenedOrUnusedTrustSourceFromAnEmptyManager() throws Exception {
+        Exception failure = new Exception("session failed");
         report.trustSource("PKCS12");
         assertTrue(report.trustExplanation(null).contains("not reached"));
         report.trustRequired(ServerCertificateValidation.FULL, true);
@@ -165,10 +177,22 @@ class TrustVerificationTest {
         assertTrue(report.trustExplanation(null).contains("do not require a server certificate"));
         report.trustRequired(ServerCertificateValidation.NONE, true);
         assertTrue(report.trustExplanation(null).contains("skipped"));
+        assertFalse(report.trustExplanation(failure).contains(DIRECTORY_HINT));
         try (AutoCloseable resource = TrustDirectory.open(dir)) {
-            report.trustLoaded(settings(dir), (TrustListManager) resource, issuer);
+            TrustListManager manager = (TrustListManager) resource;
+            report.trustLoaded(settings(dir), manager, issuer);
+            assertTrue(report.trustExplanation(null).contains("trusted certificates = 0"));
+            assertFalse(report.trustExplanation(null).contains(DIRECTORY_HINT));
+            assertTrue(report.trustExplanation(failure).contains(DIRECTORY_HINT));
+            KeyStoreSettings store = new KeyStoreSettings("JKS", dir.resolve("trust.jks"), null);
+            report.trustLoaded(settings(dir).withKeyStores(null, null, store), manager, issuer);
+            assertFalse(report.trustExplanation(failure).contains(DIRECTORY_HINT));
         }
-        assertTrue(report.trustExplanation(null).contains("trusted certificates = 0"));
+        TrustListManager unavailable = mock(TrustListManager.class);
+        when(unavailable.getTrustedCertificates()).thenThrow(new IllegalStateException());
+        report.trustLoaded(settings(dir), unavailable, issuer);
+        assertTrue(report.trustExplanation(failure).contains("counts are unavailable"));
+        assertFalse(report.trustExplanation(failure).contains(DIRECTORY_HINT));
         ConnectionDiagnostics running = new ConnectionDiagnostics();
         running.trustLoaded(null, null, null);
         assertEquals("", running.trustExplanation(null));

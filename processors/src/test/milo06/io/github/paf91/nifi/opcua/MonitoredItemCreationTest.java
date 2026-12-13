@@ -8,12 +8,14 @@ import static org.mockito.Mockito.*;
 import org.eclipse.milo.opcua.sdk.client.OpcUaClient;
 import org.eclipse.milo.opcua.sdk.client.OpcUaSession;
 import org.eclipse.milo.opcua.sdk.client.subscriptions.OpcUaSubscription;
+import org.eclipse.milo.opcua.stack.core.AttributeId;
 import org.eclipse.milo.opcua.stack.core.Identifiers;
 import org.eclipse.milo.opcua.stack.core.StatusCodes;
 import org.eclipse.milo.opcua.stack.core.UaException;
 import org.eclipse.milo.opcua.stack.core.UaServiceFaultException;
 import org.eclipse.milo.opcua.stack.core.channel.MessageAbortException;
 import org.eclipse.milo.opcua.stack.core.types.builtin.*;
+import org.eclipse.milo.opcua.stack.core.types.builtin.unsigned.UInteger;
 import org.eclipse.milo.opcua.stack.core.types.enumerated.TimestampsToReturn;
 import org.eclipse.milo.opcua.stack.core.types.structured.*;
 import org.junit.jupiter.api.BeforeEach;
@@ -24,28 +26,63 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 class MonitoredItemCreationTest {
+    private static final NodeId TOKEN = new NodeId(0, 7);
+    private static final UInteger LIMIT_HANDLE = uint(42);
     private final OpcUaClient client = mock(OpcUaClient.class, CALLS_REAL_METHODS);
     private final OpcUaSubscription subscription =
             new OpcUaSubscription(
                     client, uint(1), 1000.0, uint(60), uint(20), uint(65535), true, ubyte(0));
     private final List<CreateMonitoredItemsRequest> sent = new ArrayList<>();
+    private final CompletableFuture<ReadResponse> limitRead = new CompletableFuture<>();
+    private int nextRequestHandle = LIMIT_HANDLE.intValue();
     private int serverLimit = 100;
     private int nextItemId = 1;
     private int lowerLimitAfterItems = Integer.MAX_VALUE;
     private long rejectionStatus = StatusCodes.Bad_TooManyOperations;
     private StatusCode itemStatus = StatusCode.GOOD;
+    private Runnable onLimitRead = () -> {};
     private Runnable onRejection = () -> {};
+
+    private RequestHeader requestHeader(NodeId token) {
+        return new RequestHeader(
+                token, DateTime.now(), uint(nextRequestHandle++), uint(0), null, uint(1000), null);
+    }
 
     @BeforeEach
     void simulateServerResponses() {
         OpcUaSession session = mock(OpcUaSession.class);
-        when(session.getAuthenticationToken()).thenReturn(NodeId.NULL_VALUE);
+        when(session.getAuthenticationToken()).thenReturn(TOKEN);
         doReturn(CompletableFuture.completedFuture(session)).when(client).getSession();
-        doReturn(mock(RequestHeader.class)).when(client).newRequestHeader(any(NodeId.class));
+        doAnswer(call -> requestHeader(call.getArgument(0)))
+                .when(client)
+                .newRequestHeader(any(NodeId.class));
+        doAnswer(
+                        call -> {
+                            ReadRequest request = call.getArgument(0);
+                            assertEquals(
+                                    TOKEN, request.getRequestHeader().getAuthenticationToken());
+                            assertEquals(
+                                    LIMIT_HANDLE, request.getRequestHeader().getRequestHandle());
+                            assertEquals(0.0, request.getMaxAge());
+                            assertEquals(
+                                    TimestampsToReturn.Neither, request.getTimestampsToReturn());
+                            assertEquals(1, request.getNodesToRead().length);
+                            ReadValueId limit = request.getNodesToRead()[0];
+                            assertEquals(
+                                    Identifiers
+                                            .Server_ServerCapabilities_OperationLimits_MaxMonitoredItemsPerCall,
+                                    limit.getNodeId());
+                            assertEquals(AttributeId.Value.uid(), limit.getAttributeId());
+                            onLimitRead.run();
+                            return limitRead;
+                        })
+                .when(client)
+                .sendRequest(any(ReadRequest.class));
         // Exercise Milo's real subscription and request construction, replacing only transport.
         doAnswer(
                         call -> {
@@ -57,16 +94,10 @@ class MonitoredItemCreationTest {
                                     new CompletableFuture<>();
                             if (size > serverLimit) {
                                 onRejection.run();
-                                ResponseHeader header =
-                                        new ResponseHeader(
-                                                DateTime.now(),
-                                                request.getRequestHeader().getRequestHandle(),
-                                                new StatusCode(rejectionStatus),
-                                                null,
-                                                new String[0],
-                                                null);
                                 response.completeExceptionally(
-                                        new UaServiceFaultException(new ServiceFault(header)));
+                                        serviceFault(
+                                                request.getRequestHeader().getRequestHandle(),
+                                                rejectionStatus));
                             } else {
                                 MonitoredItemCreateResult[] results =
                                         new MonitoredItemCreateResult[size];
@@ -89,14 +120,20 @@ class MonitoredItemCreationTest {
                 .sendRequest(any(CreateMonitoredItemsRequest.class));
     }
 
-    private void advertise(DataValue value) {
-        doReturn(CompletableFuture.completedFuture(value))
-                .when(client)
-                .readValue(
-                        0.0,
-                        TimestampsToReturn.Neither,
-                        Identifiers
-                                .Server_ServerCapabilities_OperationLimits_MaxMonitoredItemsPerCall);
+    private static UaServiceFaultException serviceFault(UInteger handle, long status) {
+        ResponseHeader header =
+                new ResponseHeader(
+                        DateTime.now(), handle, new StatusCode(status), null, new String[0], null);
+        return new UaServiceFaultException(new ServiceFault(header));
+    }
+
+    private void advertise(DataValue... values) {
+        limitRead.complete(new ReadResponse(null, values, null));
+    }
+
+    private void createOneItem(ConnectionAttempt attempt, long timeout) throws Exception {
+        OpcConnection.createMonitoredItems(
+                client, subscription, tags(1), (tag, value) -> {}, attempt, timeout);
     }
 
     private List<TagDefinition> tags(int count) {
@@ -160,21 +197,124 @@ class MonitoredItemCreationTest {
         assertEquals(Arrays.asList(100, 1), batchSizes());
     }
 
+    @ParameterizedTest
+    @ValueSource(longs = {StatusCodes.Bad_ServiceUnsupported, StatusCodes.Bad_UserAccessDenied})
+    void retainsLocalCapWhenTheServerRejectsTheOptionalLimitRead(long status) throws Exception {
+        limitRead.completeExceptionally(serviceFault(LIMIT_HANDLE, status));
+        List<TagDefinition> tags = tags(101);
+        OpcConnection.createMonitoredItems(
+                client, subscription, tags, (tag, value) -> {}, new ConnectionAttempt(), 1000);
+        verify(client).sendRequest(any(ReadRequest.class));
+        assertEquals(Arrays.asList(100, 1), batchSizes());
+        assertEquals(
+                tags.stream().map(TagDefinition::nodeId).collect(Collectors.toSet()),
+                subscription.getMonitoredItems().stream()
+                        .map(item -> item.getReadValueId().getNodeId())
+                        .collect(Collectors.toSet()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {StatusCodes.Bad_ServiceUnsupported, StatusCodes.Bad_UserAccessDenied})
+    void propagatesSessionFaultsBeforeReadingTheLimit(long status) {
+        UaServiceFaultException fault = serviceFault(LIMIT_HANDLE, status);
+        CompletableFuture<OpcUaSession> session = new CompletableFuture<>();
+        session.completeExceptionally(fault);
+        doReturn(session).when(client).getSession();
+        assertSetupFailure(fault);
+        verify(client, never()).sendRequest(any(ReadRequest.class));
+    }
+
+    static Stream<Exception> fatalLimitReadFailures() {
+        return Stream.of(
+                serviceFault(uint(0), StatusCodes.Bad_UserAccessDenied),
+                serviceFault(
+                        uint(LIMIT_HANDLE.longValue() + 1), StatusCodes.Bad_ServiceUnsupported),
+                serviceFault(LIMIT_HANDLE, StatusCodes.Bad_SessionIdInvalid),
+                serviceFault(LIMIT_HANDLE, StatusCodes.Bad_Timeout),
+                new UaException(StatusCodes.Bad_UserAccessDenied),
+                new UaException(StatusCodes.Bad_ServiceUnsupported),
+                new UaException(StatusCodes.Bad_ConnectionClosed));
+    }
+
+    @ParameterizedTest
+    @MethodSource("fatalLimitReadFailures")
+    void propagatesOtherLimitReadFailures(Exception failure) {
+        limitRead.completeExceptionally(failure);
+        assertSetupFailure(failure);
+        verify(client).sendRequest(any(ReadRequest.class));
+    }
+
+    private void assertSetupFailure(Exception failure) {
+        ExecutionException error =
+                assertThrows(
+                        ExecutionException.class,
+                        () -> createOneItem(new ConnectionAttempt(), 1000));
+        assertSame(failure, error.getCause());
+        assertTrue(sent.isEmpty());
+    }
+
+    @Test
+    void stopsWhenTheLimitReadReturnsNoResults() {
+        advertise();
+        assertThrows(
+                IllegalStateException.class, () -> createOneItem(new ConnectionAttempt(), 1000));
+        assertTrue(sent.isEmpty());
+    }
+
+    @Test
+    void sessionTimeoutLeavesTheSharedSessionFutureIntact() {
+        CompletableFuture<OpcUaSession> session = new CompletableFuture<>();
+        doReturn(session).when(client).getSession();
+        assertThrows(TimeoutException.class, () -> createOneItem(new ConnectionAttempt(), 25));
+        assertFalse(session.isDone());
+        verify(client, never()).sendRequest(any(ReadRequest.class));
+        assertTrue(sent.isEmpty());
+    }
+
+    @Test
+    void doesNotSendTheLimitReadAfterTheDeadlineExpires() {
+        AtomicLong now = new AtomicLong();
+        ConnectionAttempt attempt = new ConnectionAttempt(null, now::get);
+        advertise(new DataValue(new Variant(uint(1))));
+        doAnswer(
+                        call -> {
+                            now.set(TimeUnit.SECONDS.toNanos(1));
+                            return requestHeader(TOKEN);
+                        })
+                .when(client)
+                .newRequestHeader(TOKEN);
+        assertThrows(TimeoutException.class, () -> createOneItem(attempt, 1000));
+        verify(client, never()).sendRequest(any(ReadRequest.class));
+        assertTrue(sent.isEmpty());
+    }
+
     @Test
     void timesOutTheLimitReadBeforeCreatingItems() {
-        CompletableFuture<DataValue> pending = new CompletableFuture<>();
-        doReturn(pending).when(client).readValue(anyDouble(), any(), any(NodeId.class));
-        assertThrows(
-                TimeoutException.class,
-                () ->
-                        OpcConnection.createMonitoredItems(
-                                client,
-                                subscription,
-                                tags(1),
-                                (tag, value) -> {},
-                                new ConnectionAttempt(),
-                                25));
-        assertTrue(pending.isCancelled());
+        assertThrows(TimeoutException.class, () -> createOneItem(new ConnectionAttempt(), 100));
+        assertTrue(limitRead.isCancelled());
+        assertTrue(sent.isEmpty());
+    }
+
+    @Test
+    void stoppingSetupCancelsThePendingLimitRead() {
+        ConnectionAttempt attempt = new ConnectionAttempt();
+        onLimitRead = attempt::cancel;
+        assertThrows(CancellationException.class, () -> createOneItem(attempt, 1000));
+        assertTrue(limitRead.isCancelled());
+        assertTrue(sent.isEmpty());
+    }
+
+    @Test
+    void interruptedLimitReadPreservesTheInterruptFlag() {
+        onLimitRead = () -> Thread.currentThread().interrupt();
+        try {
+            assertThrows(
+                    InterruptedException.class, () -> createOneItem(new ConnectionAttempt(), 1000));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertTrue(limitRead.isCancelled());
         assertTrue(sent.isEmpty());
     }
 

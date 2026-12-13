@@ -9,16 +9,16 @@ python3 scripts/check-project.py
 python3 -m unittest discover -s tests -v
 
 mvn -B -ntp clean verify
-python3 scripts/verify-nar.py nar/target/nifi-opcua-1.23.2-1.0.5-SNAPSHOT.nar 52
-python3 scripts/nar-inventory.py nar/target/nifi-opcua-1.23.2-1.0.5-SNAPSHOT.nar --output nar/target/dependency-inventory.json
+python3 scripts/verify-nar.py nar/target/nifi-opcua-1.23.2-1.0.7.nar 52
+python3 scripts/nar-inventory.py nar/target/nifi-opcua-1.23.2-1.0.7.nar --output nar/target/dependency-inventory.json
 ```
 
 Save the legacy NAR/reports outside target, switch to JDK 21, then:
 
 ```sh
 mvn -B -ntp -Pnifi2 clean verify
-python3 scripts/verify-nar.py nar/target/nifi-opcua-2.12.0-1.0.5-SNAPSHOT.nar 65
-python3 scripts/nar-inventory.py nar/target/nifi-opcua-2.12.0-1.0.5-SNAPSHOT.nar --output nar/target/dependency-inventory.json
+python3 scripts/verify-nar.py nar/target/nifi-opcua-2.12.0-1.0.7.nar 65
+python3 scripts/nar-inventory.py nar/target/nifi-opcua-2.12.0-1.0.7.nar --output nar/target/dependency-inventory.json
 python3 scripts/format-java.py --check
 ```
 
@@ -52,14 +52,14 @@ CI and the local release builder cap the Maven heap at 512 MiB and the Surefire 
 
 ## Maven artifacts
 
-Both targets use group `io.github.paf91.nifi` and development version `1.0.5-SNAPSHOT`. The root build selects modules with `-Pnifi1` (the default target) or `-Pnifi2`. Maven consumers select the target by its artifact IDs.
+Both targets use group `io.github.paf91.nifi` and version `1.0.7`. The root build selects modules with `-Pnifi1` (the default target) or `-Pnifi2`. Maven consumers select the target by its artifact IDs.
 
 | Target | NAR artifact ID | Processor JAR artifact ID |
 |---|---|---|
 | NiFi 1.23.2 / Java 8 | `nifi-opcua-nar` | `nifi-opcua-processors` |
 | NiFi 2.12.0 / Java 21 | `nifi-opcua-nifi2-nar` | `nifi-opcua-nifi2-processors` |
 
-In NiFi, both variants identify the bundle as `io.github.paf91.nifi:nifi-opcua-nar:1.0.5-SNAPSHOT`. Use the NAR for the installed NiFi/JDK target. [Operator filenames and installation](installation.md#pick-the-artifact)
+In NiFi, both variants identify the bundle as `io.github.paf91.nifi:nifi-opcua-nar:1.0.7`. Use the NAR for the installed NiFi/JDK target. [Operator filenames and installation](installation.md#pick-the-artifact)
 
 For local Maven consumption, install both variants into the same local repository. Run the first command on JDK 8, then switch to JDK 21 for the second.
 
@@ -76,14 +76,14 @@ In a separate consumer POM, select the NAR artifact ID and declare its type as `
 <dependency>
   <groupId>io.github.paf91.nifi</groupId>
   <artifactId>nifi-opcua-nifi2-nar</artifactId>
-  <version>1.0.5-SNAPSHOT</version>
+  <version>1.0.7</version>
   <type>nar</type>
 </dependency>
 ```
 
 Before publishing, resolve each of the four artifact IDs from a consumer project with a single dependency. Run `mvn dependency:tree -Dscope=runtime` and compare the resolved JAR filenames and SHA-256 digests with the target NAR inventory. This catches dependency versions selected only by the producer's dependency management. The NiFi API and SLF4J API should have provided scope in the published POMs and should be absent from the consumer runtime.
 
-These install commands prepare a local SNAPSHOT. A future Maven Central release requires a release version, a Central Portal account authorized for the namespace, and PGP signatures for the artifacts and POMs submitted. [Central Portal registration](https://central.sonatype.org/register/central-portal/) · [Maven Central publishing requirements](https://central.sonatype.org/publish/requirements/)
+These commands install the candidate artifacts in your local Maven repository. Publishing to Maven Central requires a Central Portal account authorized for the namespace and PGP signatures for the submitted artifacts and POMs. [Central Portal registration](https://central.sonatype.org/register/central-portal/) · [Maven Central publishing requirements](https://central.sonatype.org/publish/requirements/)
 
 ## Artifact verification
 
@@ -118,7 +118,7 @@ The exporter creates `dist/nifi-opcua-source.tar.gz` with root directory `nifi-o
 
 **Do not mirror private development history into a public repository.** Deleting a file in a later commit does not remove earlier copies. The first public import should use the clean snapshot when the private history contains customer material. Do not copy the private repository's `.git` directory, refs or tags.
 
-For a reviewed snapshot, the publication sequence is:
+For the first public import of a reviewed snapshot, follow these steps.
 
 1. Extract and inspect the source archive.
 2. Run repository checks and both builds from that clean tree.
@@ -128,19 +128,19 @@ For a reviewed snapshot, the publication sequence is:
 6. Enable private vulnerability reporting and branch protection; require CI checks.
 7. Verify that GitHub Actions actually passes before attaching a binary release.
 
-The GitHub repository is `paf91/nifi-opcua`. Updating local source or artifacts does not publish them. The preparation scripts do not create repositories or push changes.
+The existing public repository is `paf91/nifi-opcua`. The preparation scripts produce local source and build artifacts for review. Verify the repository's CI results before publishing a release.
 
 ## Automated local release
 
 After committing the intended source, run from Linux or WSL:
 
 ```sh
-python3 scripts/release.py --output dist/release-1.0.5-SNAPSHOT --maven-cache ~/.m2
+python3 scripts/release.py --output dist/release-1.0.7 --maven-cache ~/.m2
 ```
 
 The output directory must not exist. This builds from a clean Git archive in a temporary directory, not from existing Maven target directories. It builds the pinned open62541 fixture, requires its integration and recovery suites in both profiles, verifies NAR packaging and formatting, builds the demo, queries OSV, and creates a bundle containing source, binaries, test reports, independent-server logs, dependency inventories, commit/image metadata and SHA-256 checksums. Both builds use the same commit-derived archive timestamp by default. For a reproducibility check, pass `--output-timestamp` with the previous bundle’s `outputTimestamp` and compare NAR hashes; source and tool changes can still change the result. This improves artifact traceability; bit-for-bit reproducibility across arbitrary toolchains is not claimed.
 
-The archive and its checksum retain the full output name: `dist/release-1.0.5-SNAPSHOT.tar.gz` and `dist/release-1.0.5-SNAPSHOT.tar.gz.sha256`. The archive's internal root is `nifi-opcua-release`. Existing archives or checksum files are rejected before building and are never overwritten. Failed output retains an `INCOMPLETE` marker, including packaging failures, and must not be distributed. The script never pushes, publishes or deploys. Runtime acceptance is separate: run [the acceptance harness](acceptance.md) against the resulting NARs and retain its hash-linked reports. Do not label a new binary runtime-tested merely because an earlier binary passed.
+The archive and checksum are `dist/release-1.0.7.tar.gz` and `dist/release-1.0.7.tar.gz.sha256`. The archive's internal root is `nifi-opcua-release`. Existing archives or checksum files are rejected before building and are never overwritten. Failed output retains an `INCOMPLETE` marker, including packaging failures, and must not be distributed. The script never pushes, publishes or deploys. For runtime acceptance, run [the acceptance harness](acceptance.md) against the resulting NARs and retain its hash-linked reports. Do not label a new binary runtime-tested merely because an earlier binary passed.
 
 The CI workflow also checks bundled dependency advisories on pushes, pull requests, manual runs and a weekly schedule. An API failure fails the check; review the uploaded report rather than treating unavailable advisory data as a pass.
 

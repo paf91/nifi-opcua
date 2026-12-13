@@ -167,8 +167,11 @@ int main(int argc, char **argv) {
     FILE *ready = fopen("ready.txt", "w"); if(!ready) return 2;
     fprintf(ready, "%u", ns); fclose(ready);
     while(running) {
-        if(access("pause.flag", F_OK) == 0) usleep(10000);
-        else UA_Server_run_iterate(server, true);
+        if(access("pause.flag", F_OK) == 0) {
+            /* Apply local sensor writes while the server is unable to answer the client. */
+            applyControl(server, NULL);
+            usleep(10000);
+        } else UA_Server_run_iterate(server, true);
     }
     UA_Server_run_shutdown(server); UA_Server_delete(server);
     return 0;

@@ -18,7 +18,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
 @Timeout(15)
@@ -32,6 +34,8 @@ class TagMetadataTest {
                     4408652,
                     LocalizedText.english("°C"),
                     LocalizedText.english("degree Celsius"));
+    private static final String DOUBLE = Identifiers.Double.toParseableString();
+    private static final StatusCode SEMANTICS_CHANGED = new StatusCode(0x4000L);
 
     private static List<TagDefinition> tags(int count) {
         List<TagDefinition> tags = new ArrayList<>();
@@ -41,6 +45,10 @@ class TagMetadataTest {
     }
 
     private static CompletableFuture<ReadResponse> read(List<ReadValueId> requests) {
+        return read(requests, UNITS);
+    }
+
+    private static CompletableFuture<ReadResponse> read(List<ReadValueId> requests, Object units) {
         DataValue[] values = new DataValue[requests.size()];
         for (int i = 0; i < values.length; i++)
             values[i] =
@@ -50,7 +58,7 @@ class TagMetadataTest {
                                                     .getAttributeId()
                                                     .equals(AttributeId.DataType.uid())
                                             ? Identifiers.Double
-                                            : UNITS));
+                                            : units));
         return CompletableFuture.completedFuture(new ReadResponse(null, values, null));
     }
 
@@ -90,6 +98,173 @@ class TagMetadataTest {
         CompletableFuture<T> future = new CompletableFuture<>();
         future.completeExceptionally(error);
         return future;
+    }
+
+    @Test
+    void repeatedSignalsCoalesceAndAnOlderLookupCannotPublishAfterANewerSignal() throws Exception {
+        ConnectionAttempt attempt = new ConnectionAttempt();
+        List<TagDefinition> tags = tags(3);
+        TagMetadata initial = new TagMetadata(DOUBLE, UNITS);
+        TagDefinition target = tags.get(0).withMetadata(initial);
+        TagDefinition second = tags.get(1).withMetadata(initial);
+        TagDefinition quiet = tags.get(2).withMetadata(initial);
+        BlockingQueue<List<TagDefinition>> requests = new LinkedBlockingQueue<>();
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        CountDownLatch releaseSecond = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+        EngineeringUnitsRefresh refresh =
+                new EngineeringUnitsRefresh(
+                        attempt,
+                        500,
+                        batch -> {
+                            int call = calls.incrementAndGet();
+                            requests.add(batch);
+                            CountDownLatch release = call == 1 ? releaseFirst : releaseSecond;
+                            assertTrue(release.await(5, TimeUnit.SECONDS));
+                            return Collections.nCopies(
+                                    batch.size(), new TagMetadata("ignored", UNITS));
+                        });
+        try {
+            TagDefinition flagged = refresh.snapshot(target, SEMANTICS_CHANGED);
+            assertFalse(flagged.metadata().hasUnits());
+            assertEquals(DOUBLE, flagged.metadata().dataType);
+            assertEquals(Collections.singletonList(target), requests.poll(3, TimeUnit.SECONDS));
+
+            for (int i = 0; i < 10; i++)
+                assertFalse(refresh.snapshot(target, SEMANTICS_CHANGED).metadata().hasUnits());
+            assertFalse(refresh.snapshot(second, SEMANTICS_CHANGED).metadata().hasUnits());
+            assertSame(quiet, refresh.snapshot(quiet, StatusCode.GOOD));
+            assertEquals(1, calls.get());
+
+            releaseFirst.countDown();
+            assertEquals(Arrays.asList(target, second), requests.poll(3, TimeUnit.SECONDS));
+            assertFalse(refresh.snapshot(target, StatusCode.GOOD).metadata().hasUnits());
+            releaseSecond.countDown();
+            assertEquals(DOUBLE, awaitUnits(refresh, target).metadata().dataType);
+            assertEquals(DOUBLE, awaitUnits(refresh, second).metadata().dataType);
+            assertEquals(2, calls.get());
+            assertFalse(flagged.metadata().hasUnits());
+            assertSame(quiet, refresh.snapshot(quiet, StatusCode.GOOD));
+        } finally {
+            attempt.cancel();
+        }
+    }
+
+    @Test
+    void cancelledLookupCannotPublishIntoTheSuccessor() throws Exception {
+        ConnectionAttempt original = new ConnectionAttempt();
+        ConnectionAttempt successor = new ConnectionAttempt();
+        TagMetadata initial = new TagMetadata(DOUBLE, UNITS);
+        TagDefinition tag = tags(1).get(0).withMetadata(initial);
+        BlockingQueue<Thread> worker = new LinkedBlockingQueue<>();
+        CompletableFuture<TagMetadata> late = new CompletableFuture<>();
+        EngineeringUnitsRefresh oldRefresh =
+                new EngineeringUnitsRefresh(
+                        original,
+                        500,
+                        batch -> {
+                            worker.add(Thread.currentThread());
+                            return Collections.singletonList(late.join());
+                        });
+        EngineeringUnitsRefresh newRefresh =
+                new EngineeringUnitsRefresh(
+                        successor, 500, batch -> Collections.singletonList(initial));
+        try {
+            assertFalse(oldRefresh.snapshot(tag, SEMANTICS_CHANGED).metadata().hasUnits());
+            Thread oldWorker = worker.poll(3, TimeUnit.SECONDS);
+            assertNotNull(oldWorker);
+            original.cancel();
+            assertSame(tag, newRefresh.snapshot(tag, StatusCode.GOOD));
+            assertFalse(newRefresh.snapshot(tag, SEMANTICS_CHANGED).metadata().hasUnits());
+            TagDefinition updated = awaitUnits(newRefresh, tag);
+
+            late.complete(initial);
+            oldWorker.join(TimeUnit.SECONDS.toMillis(3));
+            assertFalse(oldWorker.isAlive());
+            assertNull(oldRefresh.snapshot(tag, StatusCode.GOOD));
+            assertSame(updated, newRefresh.snapshot(tag, StatusCode.GOOD));
+        } finally {
+            late.complete(initial);
+            original.cancel();
+            successor.cancel();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void missingOrFailedLookupRetriesOnlyWhenTheAffectedTagIsSeenAgain(boolean throwsError)
+            throws Exception {
+        ConnectionAttempt attempt = new ConnectionAttempt();
+        TagMetadata initial = new TagMetadata(DOUBLE, UNITS);
+        List<TagDefinition> tags = tags(2);
+        TagDefinition target = tags.get(0).withMetadata(initial);
+        TagDefinition quiet = tags.get(1).withMetadata(initial);
+        BlockingQueue<List<TagDefinition>> requests = new LinkedBlockingQueue<>();
+        AtomicInteger calls = new AtomicInteger();
+        EngineeringUnitsRefresh refresh =
+                new EngineeringUnitsRefresh(
+                        attempt,
+                        500,
+                        batch -> {
+                            requests.add(batch);
+                            if (calls.incrementAndGet() == 1) {
+                                if (throwsError)
+                                    throw new TimeoutException("metadata lookup failed");
+                                return Collections.singletonList(TagMetadata.EMPTY);
+                            }
+                            return Collections.singletonList(initial);
+                        });
+        try {
+            assertFalse(refresh.snapshot(target, SEMANTICS_CHANGED).metadata().hasUnits());
+            assertEquals(Collections.singletonList(target), requests.poll(3, TimeUnit.SECONDS));
+            assertNull(requests.poll(1500, TimeUnit.MILLISECONDS), "Lookup retried without demand");
+            assertSame(quiet, refresh.snapshot(quiet, StatusCode.GOOD));
+            assertEquals(DOUBLE, awaitUnits(refresh, target).metadata().dataType);
+            assertEquals(Collections.singletonList(target), requests.poll(3, TimeUnit.SECONDS));
+            assertEquals(2, calls.get());
+        } finally {
+            attempt.cancel();
+        }
+    }
+
+    @Test
+    void skipsLiveUnitsRefreshForDataTypeOnlyAndForVerification() {
+        ConnectionAttempt attempt = new ConnectionAttempt();
+        try {
+            TagMetadataReader reader =
+                    reader(
+                            attempt,
+                            1000,
+                            requests -> fail("Unrequested metadata read"),
+                            paths -> fail("Unrequested EngineeringUnits browse"));
+            BiConsumer<TagDefinition, DataValue> consumer = (tag, value) -> {};
+            OutputSettings dataTypeOnly =
+                    OutputOptionsTest.output(
+                            "tag,value,dataType", "JSON Array", "ISO-8601", false, 0);
+            assertSame(
+                    consumer,
+                    reader.refreshUnitsOnChange(
+                            consumer, dataTypeOnly, new ConnectionDiagnostics()));
+            assertSame(
+                    consumer,
+                    reader.refreshUnitsOnChange(
+                            consumer,
+                            OUTPUT,
+                            new ConnectionDiagnostics(UnaryOperator.identity(), true)));
+        } finally {
+            attempt.cancel();
+        }
+    }
+
+    private static TagDefinition awaitUnits(EngineeringUnitsRefresh refresh, TagDefinition tag)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        do {
+            TagDefinition snapshot = refresh.snapshot(tag, StatusCode.GOOD);
+            if (snapshot.metadata().hasUnits()) return snapshot;
+            Thread.sleep(10);
+        } while (System.nanoTime() < deadline);
+        return fail("No refreshed units for " + tag.alias());
     }
 
     @Test
@@ -505,6 +680,50 @@ class TagMetadataTest {
     }
 
     @Test
+    void discardsUnitsDecodedAtTheDeadlineAndAllowsAFreshLookup() throws Exception {
+        int timeout = 100;
+        AtomicLong now = new AtomicLong();
+        AtomicInteger decodes = new AtomicInteger();
+        ExtensionObject encoded =
+                extension(
+                        Identifiers.EUInformation_Encoding_DefaultBinary,
+                        new ByteString(new byte[4]));
+        TagMetadataReader reader =
+                new TagMetadataReader(
+                        new ConnectionAttempt(null, now::get),
+                        timeout,
+                        requests -> read(requests, encoded),
+                        TagMetadataTest::translate,
+                        new NamespaceTable(),
+                        value -> {
+                            assertSame(encoded, value);
+                            if (decodes.incrementAndGet() == 1)
+                                now.set(TimeUnit.MILLISECONDS.toNanos(timeout));
+                            return UNITS;
+                        });
+        ConnectionDiagnostics report = new ConnectionDiagnostics();
+        List<TagDefinition> resolved = reader.load(tags(1), OUTPUT, report);
+        assertEquals(1, decodes.get());
+        assertEquals(
+                "TimeoutException",
+                ((Map<?, ?>) report.snapshot().get("tagMetadata")).get("failure"));
+        JsonNode record =
+                new ObjectMapper()
+                        .readTree(
+                                NotificationJson.encode(
+                                        resolved.get(0),
+                                        new DataValue(new Variant(42)),
+                                        4096,
+                                        OUTPUT));
+        assertEquals(42, record.get("value").intValue());
+        assertEquals(DOUBLE, record.get("dataType").asText());
+        assertTrue(record.get("engineeringUnits").isNull());
+
+        assertTrue(reader.readEngineeringUnits(resolved).get(0).hasUnits());
+        assertEquals(2, decodes.get());
+    }
+
+    @Test
     void stopCancellationIsNotConvertedIntoOptionalMetadataFailure() throws Exception {
         ConnectionAttempt attempt = new ConnectionAttempt();
         AtomicInteger calls = new AtomicInteger();
@@ -563,19 +782,19 @@ class TagMetadataTest {
                 kind.equals("xml")
                         ? MemoryBoundsTest.xml(String.join("", Collections.nCopies(16385, "x")))
                         : new ByteString(new byte[kind.equals("binary") ? 16385 : 4]);
-        Class<?> type = kind.equals("xml") ? XmlElement.class : ByteString.class;
-        ExtensionObject extension;
+        assertRejectedExtension(extension(id, body));
+    }
+
+    private static ExtensionObject extension(NodeId id, Object body) throws Exception {
+        Class<?> type = body instanceof XmlElement ? XmlElement.class : ByteString.class;
         try {
-            extension =
-                    ExtensionObject.class.getConstructor(type, NodeId.class).newInstance(body, id);
+            return ExtensionObject.class.getConstructor(type, NodeId.class).newInstance(body, id);
         } catch (NoSuchMethodException modern) {
-            extension =
-                    (ExtensionObject)
-                            ExtensionObject.class
-                                    .getMethod("of", type, NodeId.class)
-                                    .invoke(null, body, id);
+            return (ExtensionObject)
+                    ExtensionObject.class
+                            .getMethod("of", type, NodeId.class)
+                            .invoke(null, body, id);
         }
-        assertRejectedExtension(extension);
     }
 
     static void assertRejectedExtension(ExtensionObject encoded) throws Exception {
@@ -586,14 +805,7 @@ class TagMetadataTest {
                 new TagMetadataReader(
                         new ConnectionAttempt(),
                         2000,
-                        requests ->
-                                CompletableFuture.completedFuture(
-                                        new ReadResponse(
-                                                null,
-                                                new DataValue[] {
-                                                    new DataValue(new Variant(encoded))
-                                                },
-                                                null)),
+                        requests -> read(requests, encoded),
                         TagMetadataTest::translate,
                         new NamespaceTable(),
                         ignored -> {
